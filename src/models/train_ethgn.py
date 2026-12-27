@@ -1,0 +1,348 @@
+"""Phase 3 Trainer: Primary P1 (E-THGN: 2L Edge-HGT + GRU) + 5 Core Ablations (A1, A2, A3, A9, A11).
+
+Saves per-horizon AND full-trajectory `[N_p, T]` out-of-fold seed-averaged probability arrays
+so early-detection metrics (`ES`, `D_obs`, `Flip Rate`), paired bootstrap vs `B2plus_XGB_Graph`,
+and Level-1/Level-2 explainers all read the exact same verified predictions.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import time
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import pandas as pd
+import torch
+import torch.nn.functional as F
+import yaml
+from sklearn.metrics import average_precision_score
+
+from src.data.splits import load_splits
+from src.data.temporal_snapshots import build_monthly_bundle
+from src.eval.metrics import (
+    compute_auec,
+    compute_classification_metrics,
+    compute_earliness_and_delay,
+    paired_bootstrap_ap_diff,
+    select_best_f1_threshold,
+    threshold_at_target_fpr,
+)
+from src.models.baselines_gnn import fit_temperature
+from src.models.ethgn import ETHGN, FocalLossWithLogits
+
+
+def _set_seed(seed: int) -> None:
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
+
+
+def _horizon_step_indices(months_since_t0: np.ndarray, indices: np.ndarray, h_months: int, T: int) -> np.ndarray:
+    """Map each provider to its snapshot index corresponding to ΔT = `h_months` after t0."""
+    target_dt = h_months - 1
+    out = np.empty(len(indices), dtype=np.int64)
+    for k, pi in enumerate(indices):
+        row = months_since_t0[pi]
+        # Latest observed snapshot <= target_dt (handles short/cold-start providers cleanly)
+        valid = np.where((row >= 0) & (row <= target_dt))[0]
+        if len(valid) > 0:
+            out[k] = valid[-1]
+        else:
+            seen = np.where(row >= 0)[0]
+            out[k] = seen[0] if len(seen) > 0 else T - 1
+    return out
+
+
+def run_ethgn_experiment(
+    run_name: str,
+    claims: pd.DataFrame,
+    bene: pd.DataFrame,
+    labels: pd.DataFrame,
+    splits: dict[str, Any],
+    horizons_months: list[int],
+    seeds: list[int],
+    regime: str = "A",
+    include_phy: bool = True,
+    include_bene: bool = True,
+    include_codes: bool = True,
+    include_bene_attributes: bool = True,
+    include_shortcuts: bool = True,
+    use_gru: bool = True,
+    loss_type: str = "focal",
+    epochs: int = 45,
+    lr: float = 1.5e-3,
+    hidden_dim: int = 64,
+    gru_dim: int = 64,
+    spatial_window_months: int = 3,
+    out_dir: Path = Path("artifacts"),
+    save_checkpoints: bool = False,
+    device_str: str | None = None,
+) -> dict[str, Any]:
+    device = torch.device(device_str or ("cuda" if torch.cuda.is_available() else "cpu"))
+    providers = labels["Provider"].astype(str).tolist()
+    p_map = {p: i for i, p in enumerate(providers)}
+    y_all = labels["y"].to_numpy(dtype=np.float32)
+    N_p = len(providers)
+
+    oof_dir = out_dir / "oof"
+    ckpt_dir = out_dir / "checkpoints" / run_name
+    oof_dir.mkdir(parents=True, exist_ok=True)
+    if save_checkpoints:
+        ckpt_dir.mkdir(parents=True, exist_ok=True)
+
+    t_start = time.time()
+    oof_h = {h: np.zeros((len(seeds), N_p), dtype=np.float64) for h in horizons_months}
+    val_f1_thrs = {h: [] for h in horizons_months}
+    val_fpr_thrs = []
+    traj_sum: np.ndarray | None = None
+    traj_cnt = np.zeros(N_p, dtype=np.float64)
+    t0_global = np.full(N_p, -1, dtype=np.int64)
+    T_global = 0
+
+    for fold_obj in splits["folds"]:
+        f_id = fold_obj["fold"]
+        tr_p, va_p, te_p = fold_obj["train"], fold_obj["val"], fold_obj["test"]
+        tr_idx = np.array([p_map[p] for p in tr_p])
+        va_idx = np.array([p_map[p] for p in va_p])
+        te_idx = np.array([p_map[p] for p in te_p])
+
+        # Build inductive causal snapshot sequences: train / val / test
+        b_tr, vocab, scaler = build_monthly_bundle(
+            claims, bene, providers, tr_p, tr_p,
+            regime=regime, spatial_window_months=spatial_window_months,
+            include_bene_attributes=include_bene_attributes, include_phy=include_phy,
+            include_bene=include_bene, include_codes=include_codes, include_shortcuts=include_shortcuts,
+        )
+        b_va, _, _ = build_monthly_bundle(
+            claims, bene, providers, tr_p, tr_p + va_p,
+            regime=regime, spatial_window_months=spatial_window_months,
+            include_bene_attributes=include_bene_attributes, include_phy=include_phy,
+            include_bene=include_bene, include_codes=include_codes, include_shortcuts=include_shortcuts,
+            vocab=vocab, scaler=scaler,
+        )
+        b_te, _, _ = build_monthly_bundle(
+            claims, bene, providers, tr_p, providers,
+            regime=regime, spatial_window_months=spatial_window_months,
+            include_bene_attributes=include_bene_attributes, include_phy=include_phy,
+            include_bene=include_bene, include_codes=include_codes, include_shortcuts=include_shortcuts,
+            vocab=vocab, scaler=scaler,
+        )
+        T = len(b_tr.months)
+        T_global = T
+        if traj_sum is None:
+            traj_sum = np.zeros((N_p, T), dtype=np.float64)
+        t0_global[te_idx] = b_te.t0_month_idx[te_idx]
+
+        # Move snapshots to device
+        tr_graphs = [g.to(device) for g in b_tr.graphs]
+        va_graphs = [g.to(device) for g in b_va.graphs]
+        te_graphs = [g.to(device) for g in b_te.graphs]
+        x_tr_t, dt_tr_t, act_tr_t = b_tr.x_p_seq.to(device), b_tr.dt_seq.to(device), b_tr.active_seq.to(device)
+        x_va_t, dt_va_t, act_va_t = b_va.x_p_seq.to(device), b_va.dt_seq.to(device), b_va.active_seq.to(device)
+        x_te_t, dt_te_t, act_te_t = b_te.x_p_seq.to(device), b_te.dt_seq.to(device), b_te.active_seq.to(device)
+        y_t = torch.tensor(y_all, dtype=torch.float32, device=device)
+        tr_idx_t = torch.tensor(tr_idx, dtype=torch.long, device=device)
+
+        pos_w = float((y_all[tr_idx] == 0).sum()) / max(float((y_all[tr_idx] == 1).sum()), 1.0)
+        ms_va = b_va.months_since_t0
+        ms_te = b_te.months_since_t0
+        h3_va_t = _horizon_step_indices(ms_va, va_idx, 3, T)
+
+        for s_i, seed in enumerate(seeds):
+            _set_seed(seed)
+            model = ETHGN(
+                metadata=b_tr.metadata,
+                node_in_dims=b_tr.node_in_dims,
+                prov_tab_dim=b_tr.prov_tab_dim,
+                hidden_dim=hidden_dim,
+                gru_dim=gru_dim,
+                num_layers=2,
+                num_heads=4,
+            ).to(device)
+            static_head = torch.nn.Linear(hidden_dim + b_tr.prov_tab_dim, 1).to(device) if not use_gru else None
+            params = list(model.parameters()) + (list(static_head.parameters()) if static_head is not None else [])
+            opt = torch.optim.AdamW(params, lr=lr, weight_decay=1e-4)
+            crit = FocalLossWithLogits(alpha_pos=0.75, gamma=2.0) if loss_type == "focal" else None
+
+            def _forward_logits(graphs, x_s, dt_s, act_s):
+                h_seq = torch.stack([model.encode_snapshot(g.x_dict, g.edge_index_dict) for g in graphs], dim=1)
+                if use_gru:
+                    return model.forward_sequence(h_seq, x_s, dt_s, act_s)
+                # Ablation A1: static cumulative HIN head (no temporal GRU)
+                return static_head(torch.cat([h_seq, x_s], dim=-1)).squeeze(-1)
+
+            best_ap, best_state, best_sh = -1.0, None, None
+            for ep in range(epochs):
+                model.train()
+                if static_head is not None:
+                    static_head.train()
+                opt.zero_grad()
+                logits_seq = _forward_logits(tr_graphs, x_tr_t, dt_tr_t, act_tr_t)
+                # Multi-horizon causal supervision over valid provider prefixes
+                mask_tr = torch.tensor(b_tr.months_since_t0[tr_idx] >= 0, dtype=torch.float32, device=device)
+                tgt = y_t[tr_idx].unsqueeze(1).expand(-1, T)
+                if loss_type == "focal":
+                    # Weighted mean over observed steps
+                    bce = F.binary_cross_entropy_with_logits(logits_seq[tr_idx_t], tgt, reduction="none")
+                    p = torch.sigmoid(logits_seq[tr_idx_t])
+                    pt = torch.where(tgt == 1, p, 1.0 - p)
+                    alpha = torch.where(tgt == 1, 0.75, 0.25)
+                    per_elem = alpha * ((1.0 - pt) ** 2.0) * bce * mask_tr
+                    loss = per_elem.sum() / mask_tr.sum().clamp(min=1.0)
+                else:
+                    bce = F.binary_cross_entropy_with_logits(
+                        logits_seq[tr_idx_t], tgt, pos_weight=torch.tensor(pos_w, device=device), reduction="none"
+                    )
+                    loss = (bce * mask_tr).sum() / mask_tr.sum().clamp(min=1.0)
+                loss.backward()
+                torch.nn.utils.clip_grad_norm_(params, 2.0)
+                opt.step()
+
+                if (ep + 1) % 5 == 0 or ep == epochs - 1:
+                    model.eval()
+                    if static_head is not None:
+                        static_head.eval()
+                    with torch.no_grad():
+                        lv = _forward_logits(va_graphs, x_va_t, dt_va_t, act_va_t).cpu().numpy()
+                    ap = float(average_precision_score(y_all[va_idx], lv[va_idx, h3_va_t]))
+                    if ap > best_ap:
+                        best_ap = ap
+                        best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+                        best_sh = {k: v.detach().cpu().clone() for k, v in static_head.state_dict().items()} if static_head else None
+
+            model.load_state_dict({k: v.to(device) for k, v in best_state.items()})
+            if static_head is not None and best_sh is not None:
+                static_head.load_state_dict({k: v.to(device) for k, v in best_sh.items()})
+            if save_checkpoints and s_i == 0:
+                torch.save({"model": best_state, "metadata": b_tr.metadata, "node_in_dims": b_tr.node_in_dims, "prov_tab_dim": b_tr.prov_tab_dim}, ckpt_dir / f"fold{f_id}_seed{seed}.pt")
+
+            model.eval()
+            if static_head is not None:
+                static_head.eval()
+            with torch.no_grad():
+                lv_all = _forward_logits(va_graphs, x_va_t, dt_va_t, act_va_t).cpu().numpy()
+                lt_all = _forward_logits(te_graphs, x_te_t, dt_te_t, act_te_t).cpu().numpy()
+
+            # Calibrate per-horizon using validation fold logits
+            temp_h3 = fit_temperature(lv_all[va_idx, h3_va_t], y_all[va_idx])
+            probs_te_traj = 1.0 / (1.0 + np.exp(-lt_all[te_idx] / temp_h3))
+            traj_sum[te_idx] += probs_te_traj
+            traj_cnt[te_idx] += 1.0
+            probs_va_h3 = 1.0 / (1.0 + np.exp(-lv_all[va_idx, h3_va_t] / temp_h3))
+            val_fpr_thrs.append(threshold_at_target_fpr(y_all[va_idx], probs_va_h3, target_fpr=0.05))
+
+            for h in horizons_months:
+                va_t = _horizon_step_indices(ms_va, va_idx, h, T)
+                te_t = _horizon_step_indices(ms_te, te_idx, h, T)
+                temp_h = fit_temperature(lv_all[va_idx, va_t], y_all[va_idx])
+                pv = 1.0 / (1.0 + np.exp(-lv_all[va_idx, va_t] / temp_h))
+                pt = 1.0 / (1.0 + np.exp(-lt_all[te_idx, te_t] / temp_h))
+                oof_h[h][s_i, te_idx] = pt
+                val_f1_thrs[h].append(select_best_f1_threshold(y_all[va_idx], pv))
+
+            print(f"[{run_name}] fold={f_id} seed={seed} best_val_AP@3m={best_ap:.4f}", flush=True)
+
+        del b_tr, b_va, b_te, tr_graphs, va_graphs, te_graphs
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+    seed_avg_h = {h: oof_h[h].mean(axis=0) for h in horizons_months}
+    traj_avg = traj_sum / np.maximum(traj_cnt[:, None], 1.0)
+    np.savez_compressed(
+        oof_dir / f"{run_name}.npz",
+        providers=np.array(providers),
+        y=y_all.astype(int),
+        t0_month_idx=t0_global,
+        traj=traj_avg,
+        **{f"h{h}m": seed_avg_h[h] for h in horizons_months},
+    )
+
+    metrics_by_h = {str(h): compute_classification_metrics(y_all, seed_avg_h[h], threshold=float(np.median(val_f1_thrs[h]))) for h in horizons_months}
+    auec = compute_auec(horizons_months, [metrics_by_h[str(h)]["pr_auc"] for h in horizons_months])
+
+    # Early-detection ES & Time-to-First-Alert (v2 guards: r=2 rule + t0 < t_end)
+    score_series = {providers[i]: [(t, float(traj_avg[i, t])) for t in range(max(0, int(t0_global[i])), T_global)] for i in range(N_p)}
+    y_map = {providers[i]: int(y_all[i]) for i in range(N_p)}
+    t0_map = {providers[i]: int(max(0, t0_global[i])) for i in range(N_p)}
+    fpr_thr = float(np.median(val_fpr_thrs))
+    earliness_r2 = compute_earliness_and_delay(score_series, y_map, t0_map, T_global - 1, fpr_thr, consecutive=2)
+    earliness_r1 = compute_earliness_and_delay(score_series, y_map, t0_map, T_global - 1, fpr_thr, consecutive=1)
+
+    # Pre-registered primary comparison vs cached B2plus_XGB_Graph at ΔT = 3 months (if present)
+    primary_cmp = {}
+    b_oof = oof_dir / f"tabular_regime_{regime}_h3m.npz"
+    if b_oof.exists() and 3 in seed_avg_h:
+        bd = np.load(b_oof)
+        assert (bd["providers"] == np.array(providers)).all(), "Provider order mismatch!"
+        primary_cmp["P1_vs_B2plus_3m"] = paired_bootstrap_ap_diff(y_all, seed_avg_h[3], bd["B2plus_XGB_Graph"], n_resamples=10000, seed=42)
+        primary_cmp["P1_vs_B1_LR_3m"] = paired_bootstrap_ap_diff(y_all, seed_avg_h[3], bd["B1_LogReg"], n_resamples=10000, seed=42)
+
+    result = {
+        "run_name": run_name,
+        "regime": regime,
+        "flags": {
+            "include_phy": include_phy,
+            "include_bene": include_bene,
+            "include_codes": include_codes,
+            "include_bene_attributes": include_bene_attributes,
+            "include_shortcuts": include_shortcuts,
+            "use_gru": use_gru,
+            "loss_type": loss_type,
+        },
+        "seeds": seeds,
+        "device": str(device),
+        "runtime_sec": round(time.time() - t_start, 2),
+        "auec": auec,
+        "horizons": metrics_by_h,
+        "earliness_r2": earliness_r2,
+        "earliness_r1": earliness_r1,
+        "primary_comparison": primary_cmp,
+    }
+    (out_dir / f"{run_name}.json").write_text(json.dumps(result, indent=2))
+    print(f"DONE [{run_name}] AUEC={auec:.4f} AP@3m={metrics_by_h.get('3', {}).get('pr_auc', 0):.4f} time={result['runtime_sec']}s", flush=True)
+    return result
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--config", default="configs/base.yaml")
+    parser.add_argument("--suite", choices=["p1", "ablations", "all"], default="p1")
+    parser.add_argument("--epochs", type=int, default=45)
+    parser.add_argument("--save-checkpoints", action="store_true")
+    args = parser.parse_args()
+
+    cfg = yaml.safe_load(Path(args.config).read_text())
+    pdir = Path(cfg["data"]["processed_dir"])
+    adir = Path(cfg["data"]["artifacts_dir"])
+    claims = pd.read_parquet(pdir / "claims.parquet")
+    bene = pd.read_parquet(pdir / "beneficiaries.parquet")
+    labels = pd.read_parquet(pdir / "labels.parquet")
+    splits = load_splits(Path(cfg["splits"]["splits_path"]))
+    horizons = cfg["temporal"]["horizons_months"]
+
+    if args.suite in ("p1", "all"):
+        run_ethgn_experiment(
+            "P1_ETHGN_regime_A", claims, bene, labels, splits, horizons,
+            seeds=cfg["seeds_headline"], regime="A", epochs=args.epochs,
+            out_dir=adir, save_checkpoints=args.save_checkpoints,
+        )
+
+    if args.suite in ("ablations", "all"):
+        ab_seeds = cfg["seeds_ablation"]
+        ablations = [
+            ("A1_no_GRU", dict(regime="A", use_gru=False)),
+            ("A2_no_Phy", dict(regime="A", include_phy=False)),
+            ("A3_no_Bene", dict(regime="A", include_bene=False)),
+            ("A9_no_BeneAttrs", dict(regime="A", include_bene_attributes=False)),
+            ("A11_Regime_Alag30", dict(regime="A_lag30")),
+            ("A11_Regime_B_intake", dict(regime="B")),
+        ]
+        for name, kw in ablations:
+            run_ethgn_experiment(name, claims, bene, labels, splits, horizons, seeds=ab_seeds, epochs=args.epochs, out_dir=adir, **kw)
+
+
+if __name__ == "__main__":
+    main()
