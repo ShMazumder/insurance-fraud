@@ -1,0 +1,53 @@
+# Locked FINAL-PLAN.MD (v2) configuration
+seed: 42
+seeds_headline: [42, 101, 202, 303, 404]
+seeds_ablation: [42, 101, 202]
+
+data:
+  raw_dir: data/raw
+  processed_dir: data/processed
+  artifacts_dir: artifacts
+  expected_files:
+    Train.csv:
+      size: 87094
+      sha256: 09315a0e0c262ddfb91df15df76b196a80de2ff1001fad46b362b562df2e7e43
+    Train_Beneficiarydata.csv:
+      size: 11444821
+      sha256: 1fb7fb14efeaae04b970bfeb3176cdf938c755748217377109081d6dae01ecfd
+    Train_Inpatientdata.csv:
+      size: 8572555
+      sha256: 395bc2d01a102bf44a26ba4b36c63e7086943eaf2d5d1489c776bf47d1613ac0
+    Train_Outpatientdata.csv:
+      size: 77391090
+      sha256: f532ed7e25f50d6abf3ba89ceeb2a23e2a352792f90d086b13999a561fd23889
+
+splits:
+  n_folds: 5
+  val_frac: 0.15
+  volume_bins: 4
+  splits_path: artifacts/splits_5fold.json
+
+temporal:
+  primary_regime: A           # A (end-of-service), A_lag30 (+30d), B (strict intake-only)
+  regimes: [A, A_lag30, B]
+  snapshot_days: 30
+  spatial_window_months: 3    # rolling active window W for HGT
+  horizons_months: [1, 2, 3, 6, 9, 12]
+  primary_horizon_months: 3
+  horizons_retrospective_pct: [10, 20, 30, 50, 75, 100]
+  churn_gap_days: 14
+  sync_gap_days: 7
+  burst_z_kappa: 2.0
+
+features:
+  include_bene_attributes: true   # toggled in Ablation A9
+  rare_code_min_freq: 5
+  max_code_hub_percentile: 99.0
+
+eval:
+  k_pcts: [0.01, 0.05, 0.10]
+  k_abs: [25, 50]
+  bootstrap_resamples: 10000
+  ece_bins: 10
+  target_fpr_for_alert: 0.05
+  alert_consecutive_snapshots: 2

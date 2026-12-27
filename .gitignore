@@ -1,0 +1,14 @@
+# Data & outputs
+data/raw/*.csv
+data/raw/*.zip
+data/processed/
+artifacts/
+reports/rohansoni634_*.ipynb
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+.pytest_cache/
+.DS_Store

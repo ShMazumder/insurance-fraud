@@ -1,0 +1,328 @@
+{
+  "hashes": {
+    "all_ok": true,
+    "files": {
+      "Train.csv": {
+        "exists": true,
+        "ok": true,
+        "size": 87094,
+        "expected_size": 87094,
+        "sha256": "09315a0e0c262ddfb91df15df76b196a80de2ff1001fad46b362b562df2e7e43",
+        "expected_sha256": "09315a0e0c262ddfb91df15df76b196a80de2ff1001fad46b362b562df2e7e43"
+      },
+      "Train_Beneficiarydata.csv": {
+        "exists": true,
+        "ok": true,
+        "size": 11444821,
+        "expected_size": 11444821,
+        "sha256": "1fb7fb14efeaae04b970bfeb3176cdf938c755748217377109081d6dae01ecfd",
+        "expected_sha256": "1fb7fb14efeaae04b970bfeb3176cdf938c755748217377109081d6dae01ecfd"
+      },
+      "Train_Inpatientdata.csv": {
+        "exists": true,
+        "ok": true,
+        "size": 8572555,
+        "expected_size": 8572555,
+        "sha256": "395bc2d01a102bf44a26ba4b36c63e7086943eaf2d5d1489c776bf47d1613ac0",
+        "expected_sha256": "395bc2d01a102bf44a26ba4b36c63e7086943eaf2d5d1489c776bf47d1613ac0"
+      },
+      "Train_Outpatientdata.csv": {
+        "exists": true,
+        "ok": true,
+        "size": 77391090,
+        "expected_size": 77391090,
+        "sha256": "f532ed7e25f50d6abf3ba89ceeb2a23e2a352792f90d086b13999a561fd23889",
+        "expected_sha256": "f532ed7e25f50d6abf3ba89ceeb2a23e2a352792f90d086b13999a561fd23889"
+      }
+    }
+  },
+  "audit": {
+    "columns": {
+      "Train.csv": [
+        "Provider",
+        "PotentialFraud"
+      ],
+      "Train_Beneficiarydata.csv": [
+        "BeneID",
+        "DOB",
+        "DOD",
+        "Gender",
+        "Race",
+        "RenalDiseaseIndicator",
+        "State",
+        "County",
+        "NoOfMonths_PartACov",
+        "NoOfMonths_PartBCov",
+        "ChronicCond_Alzheimer",
+        "ChronicCond_Heartfailure",
+        "ChronicCond_KidneyDisease",
+        "ChronicCond_Cancer",
+        "ChronicCond_ObstrPulmonary",
+        "ChronicCond_Depression",
+        "ChronicCond_Diabetes",
+        "ChronicCond_IschemicHeart",
+        "ChronicCond_Osteoporasis",
+        "ChronicCond_rheumatoidarthritis",
+        "ChronicCond_stroke",
+        "IPAnnualReimbursementAmt",
+        "IPAnnualDeductibleAmt",
+        "OPAnnualReimbursementAmt",
+        "OPAnnualDeductibleAmt"
+      ],
+      "Train_Inpatientdata.csv": [
+        "BeneID",
+        "ClaimID",
+        "ClaimStartDt",
+        "ClaimEndDt",
+        "Provider",
+        "InscClaimAmtReimbursed",
+        "AttendingPhysician",
+        "OperatingPhysician",
+        "OtherPhysician",
+        "AdmissionDt",
+        "ClmAdmitDiagnosisCode",
+        "DeductibleAmtPaid",
+        "DischargeDt",
+        "DiagnosisGroupCode",
+        "ClmDiagnosisCode_1",
+        "ClmDiagnosisCode_2",
+        "ClmDiagnosisCode_3",
+        "ClmDiagnosisCode_4",
+        "ClmDiagnosisCode_5",
+        "ClmDiagnosisCode_6",
+        "ClmDiagnosisCode_7",
+        "ClmDiagnosisCode_8",
+        "ClmDiagnosisCode_9",
+        "ClmDiagnosisCode_10",
+        "ClmProcedureCode_1",
+        "ClmProcedureCode_2",
+        "ClmProcedureCode_3",
+        "ClmProcedureCode_4",
+        "ClmProcedureCode_5",
+        "ClmProcedureCode_6"
+      ],
+      "Train_Outpatientdata.csv": [
+        "BeneID",
+        "ClaimID",
+        "ClaimStartDt",
+        "ClaimEndDt",
+        "Provider",
+        "InscClaimAmtReimbursed",
+        "AttendingPhysician",
+        "OperatingPhysician",
+        "OtherPhysician",
+        "ClmDiagnosisCode_1",
+        "ClmDiagnosisCode_2",
+        "ClmDiagnosisCode_3",
+        "ClmDiagnosisCode_4",
+        "ClmDiagnosisCode_5",
+        "ClmDiagnosisCode_6",
+        "ClmDiagnosisCode_7",
+        "ClmDiagnosisCode_8",
+        "ClmDiagnosisCode_9",
+        "ClmDiagnosisCode_10",
+        "ClmProcedureCode_1",
+        "ClmProcedureCode_2",
+        "ClmProcedureCode_3",
+        "ClmProcedureCode_4",
+        "ClmProcedureCode_5",
+        "ClmProcedureCode_6",
+        "DeductibleAmtPaid",
+        "ClmAdmitDiagnosisCode"
+      ]
+    },
+    "counts": {
+      "providers": 5410,
+      "positive_providers": 506,
+      "negative_providers": 4904,
+      "positive_rate_pct": 9.353,
+      "beneficiaries": 138556,
+      "bene_rows": 138556,
+      "ip_rows": 40474,
+      "op_rows": 517737,
+      "total_claims": 558211,
+      "claim_id_overlap_ip_op": 0,
+      "ip_exact_dups": 0,
+      "op_exact_dups": 0,
+      "bene_exact_dups": 0,
+      "labels_exact_dups": 0,
+      "unique_diag_codes": 11014,
+      "unique_proc_codes": 1324,
+      "unique_providers_in_claims": 5410
+    },
+    "has_admit_diag_code": {
+      "ip": true,
+      "op": true
+    },
+    "has_diag_group_code": {
+      "ip": true,
+      "op": false
+    },
+    "physicians": {
+      "ip": {
+        "unique_total": 18256,
+        "missing_by_role": {
+          "AttendingPhysician": {
+            "null_count": 112,
+            "null_pct": 0.2767208578346593
+          },
+          "OperatingPhysician": {
+            "null_count": 16644,
+            "null_pct": 41.122696051786335
+          },
+          "OtherPhysician": {
+            "null_count": 35784,
+            "null_pct": 88.41231407817364
+          }
+        }
+      },
+      "op": {
+        "unique_total": 89770,
+        "missing_by_role": {
+          "AttendingPhysician": {
+            "null_count": 1396,
+            "null_pct": 0.26963496910593604
+          },
+          "OperatingPhysician": {
+            "null_count": 427120,
+            "null_pct": 82.4974842439308
+          },
+          "OtherPhysician": {
+            "null_count": 322691,
+            "null_pct": 62.32720473908567
+          }
+        }
+      }
+    },
+    "dates": {
+      "ip": {
+        "ClaimStartDt": {
+          "min": "2008-11-27",
+          "max": "2009-12-31",
+          "null_count": 0
+        },
+        "ClaimEndDt": {
+          "min": "2009-01-01",
+          "max": "2009-12-31",
+          "null_count": 0
+        },
+        "AdmissionDt": {
+          "min": "2008-11-27",
+          "max": "2009-12-31",
+          "null_count": 0
+        },
+        "DischargeDt": {
+          "min": "2009-01-01",
+          "max": "2009-12-31",
+          "null_count": 0
+        },
+        "end_before_start": 0,
+        "discharge_before_admission": 0
+      },
+      "op": {
+        "ClaimStartDt": {
+          "min": "2008-12-12",
+          "max": "2009-12-31",
+          "null_count": 0
+        },
+        "ClaimEndDt": {
+          "min": "2008-12-28",
+          "max": "2009-12-31",
+          "null_count": 0
+        },
+        "end_before_start": 0
+      }
+    },
+    "beneficiary_encodings": {
+      "renal_values": [
+        "0",
+        "Y"
+      ],
+      "gender_values": [
+        1,
+        2
+      ],
+      "has_dod": true,
+      "annual_amt_cols": [
+        "IPAnnualReimbursementAmt",
+        "IPAnnualDeductibleAmt",
+        "OPAnnualReimbursementAmt",
+        "OPAnnualDeductibleAmt"
+      ],
+      "chronic_cols_sample_values": {
+        "ChronicCond_Alzheimer": [
+          1,
+          2
+        ],
+        "ChronicCond_Heartfailure": [
+          1,
+          2
+        ],
+        "ChronicCond_KidneyDisease": [
+          1,
+          2
+        ],
+        "ChronicCond_Cancer": [
+          1,
+          2
+        ],
+        "ChronicCond_ObstrPulmonary": [
+          1,
+          2
+        ],
+        "ChronicCond_Depression": [
+          1,
+          2
+        ],
+        "ChronicCond_Diabetes": [
+          1,
+          2
+        ],
+        "ChronicCond_IschemicHeart": [
+          1,
+          2
+        ],
+        "ChronicCond_Osteoporasis": [
+          1,
+          2
+        ],
+        "ChronicCond_rheumatoidarthritis": [
+          1,
+          2
+        ],
+        "ChronicCond_stroke": [
+          1,
+          2
+        ]
+      }
+    },
+    "reimbursement": {
+      "ip_min": 0.0,
+      "ip_max": 125000.0,
+      "ip_neg_count": 0,
+      "op_min": 0.0,
+      "op_max": 102500.0,
+      "op_neg_count": 0
+    },
+    "diag_cols": [
+      "ClmDiagnosisCode_1",
+      "ClmDiagnosisCode_10",
+      "ClmDiagnosisCode_2",
+      "ClmDiagnosisCode_3",
+      "ClmDiagnosisCode_4",
+      "ClmDiagnosisCode_5",
+      "ClmDiagnosisCode_6",
+      "ClmDiagnosisCode_7",
+      "ClmDiagnosisCode_8",
+      "ClmDiagnosisCode_9"
+    ],
+    "proc_cols": [
+      "ClmProcedureCode_1",
+      "ClmProcedureCode_2",
+      "ClmProcedureCode_3",
+      "ClmProcedureCode_4",
+      "ClmProcedureCode_5",
+      "ClmProcedureCode_6"
+    ]
+  }
+}
