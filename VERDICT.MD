@@ -26,12 +26,12 @@
 | Evaluation Criterion | Weight | Gemini | Claude | ChatGPT | Rationale |
 | :--- | :---: | :---: | :---: | :---: | :--- |
 | **1. Epistemic Honesty & Claim Discipline** | 20% | 7.0 | **9.5** | 8.5 | Claude refuses to assume Mendeley = DE-SynPUF, drops "kickback"/"upcoding"/"detection delay" overclaims, and accepts that GNNs may *not* beat XGBoost. ChatGPT adds "Potentially Coordinated" & "time-to-first-alert". Gemini slips into DE-SynPUF and "kickback triad" phrasing. |
-| **2. Literature Grounding & Verified Citations** | 15% | 4.5 | 7.0 | **9.0** | ChatGPT delivers verified DOIs for Curtis 2025, Lu 2023 (MHAMFD), Hong 2024 (MHGSL), and **HTGExplainer** (Li 2023). Claude finds **Yoo et al. 2023** (crucial finding that ML+centrality beat GNNs). Gemini cites zero external papers beyond prompt anchors. |
+| **2. Literature Grounding & Verified Citations** | 15% | 4.5 | 7.0 | **9.0** | ChatGPT delivers verified DOIs for Curtis 2025, Lu 2023 (MHAMFD), Hong 2024 (MHGSL — *not rechecked by Claude in follow-up; recheck PDF metadata before submission*), and **HTGExplainer** (Li 2023). Claude finds **Yoo et al. 2023** (crucial finding that ML+centrality beat GNNs). Gemini cites zero external papers beyond prompt anchors. |
 | **3. Graph Schema & Implementation Soundness** | 20% | **9.0** | 6.5 | 6.5 | Gemini spots the **4-hop reification depth issue**, forbids `NULL` mega-hubs, forbids `Provider` ID embeddings, adds IDF/fanout sampling & `UNK` bucketing. Claude has an **inductive-inference bug** (unparameterized edge mask $m_{uv,t}$ inside HGT). ChatGPT overloads $\mathcal{R}$ for both procedures and relations and recommends an overly brittle `HGT + TGN`. |
 | **4. Temporal Integrity & Leakage Control** | 20% | 8.5 | **9.0** | 7.5 | Claude cleanly flags `DOD`, annual totals, untimestamped chronic flags, 30-day lag test, and forbids $k\%$ for deployment. ChatGPT spots `ClaimEndDt ≠ settlement date`, but dangerously recommends `ClaimStartDt` as primary ordering without masking payouts. Gemini offers strong dual Regimes A/B and calendar replay $t_{\text{cal}}$. |
 | **5. Explainability & Coordinated-Motif Validation** | 15% | 8.0 | **9.0** | 7.5 | All three warn "attention ≠ explanation." Claude wins by pairing **motif injection + matched legitimate look-alikes + held-out motif variants** with equal-size random subgraph checks and occlusion-verified triggers. ChatGPT adds **HTGExplainer** and degree-preserving temporal null models. Gemini adds Characterization Score, IG, and SIU Case Card schema. |
 | **6. Statistical Rigor & Publication Readiness** | 10% | **9.0** | 8.0 | 7.0 | Gemini delivers 5×5 CV, paired bootstrap CIs, DeLong/Wilcoxon, Holm–Bonferroni, Brier/ECE, Flip Rate, AUEC, and reproducibility layout. Claude adds crisp pre-registered success criteria and concise abstract. ChatGPT is verbose (1,174 lines) with light execution specs. |
-| **Weighted Total** | **100%** | **7.70** | **8.23** | **7.63** | **Claude leads on research rigor; Gemini is essential for engineering rigor; ChatGPT supplies the missing literature & domain-semantics pieces.** |
+| **Weighted Total** | **100%** | **7.68** *(7.675)* | **8.20** | **7.68** *(7.675)* | **Claude leads on research rigor (8.20); Gemini and ChatGPT tie for second (7.68 each) — Gemini supplies the engineering/stats scaffold and ChatGPT supplies verified literature & domain-semantics catches.** |
 
 ---
 
@@ -104,4 +104,9 @@ Do **not** write a single line of PyTorch/HGT code until these 4 Phase-0 deliver
 1. Download `10.17632/552r52kmgb.1`, record SHA-256 hashes, run `scripts/audit_schema.py`, and replace all schema `[VERIFY]` tags with verified counts/dates/encodings.
 2. Inspect `rohansoni634` repo at a pinned commit SHA (verify exact baseline splits/features/merges) and download/read Iowa State `126e0630-b3e4-4e71-970e-93e984d4c6db` (or formally omit it if inaccessible).
 3. Lock exact `Provider`-level 5-fold split JSON + chronological cutoff dates + unit tests proving zero provider overlap, zero `NULL` hubs, and zero future-timestamp edges.
-4. Implement & log **B0, B1, B2 (RF/LGBM/XGB), and B2+ (XGB + causal graph centrality & motif counts)** across all horizons **first**—if `B2+` is already strong, that becomes the true Q1/Q2 scientific benchmark rather than an artificial weak baseline.
+---
+
+## 7. Revision Log (v2 — Post-Claude Review, 27 December 2026)
+
+1. Corrected weighted totals from exact arithmetic (`0.20, 0.15, 0.20, 0.20, 0.15, 0.10`): **Claude 8.20**, **Gemini 7.68 (7.675)**, **ChatGPT 7.68 (7.675)** — Gemini and ChatGPT tie for second; first place unchanged.
+2. Noted all 7 methodological fixes applied in [FINAL-PLAN.MD](file:///Users/rohansmac/Documents/projects/insurance-fraud/FINAL-PLAN.MD) v2: stricter Regime B intake masking, removed 5-fold Wilcoxon (`min p = 0.0625`), fixed `B2+` success-criterion wording, added `P–D`/`P–Pr` causal shortcuts, table-level motif injection + clean binary label, `ES`/2-snapshot edge cases, and tightened paper scope (dropped `P2`/`P3`, core 5 ablations + PGExplainer/occlusion fallback).
