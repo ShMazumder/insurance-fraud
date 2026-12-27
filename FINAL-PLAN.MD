@@ -1,8 +1,8 @@
-# FINAL-PLAN.MD — Locked Pre-Implementation Research Blueprint
+# FINAL-PLAN.MD (v2) — Locked Pre-Implementation Research Blueprint
 
 **Working Title:** *Explainable Temporal Heterogeneous Graph Learning for Early Detection of Potentially Coordinated Healthcare Insurance Fraud*  
 **Target Journal:** *Discover Applied Sciences* (Springer Nature; verify exact quartile, keyword cap, and formatting rules immediately prior to submission `[VERIFY]`)  
-**Status:** **LOCKED** (post-comparison synthesis of Gemini, Claude, and ChatGPT plans — see [VERDICT.MD](file:///Users/rohansmac/Documents/projects/insurance-fraud/VERDICT.MD))  
+**Status:** **LOCKED v2** (post-comparison synthesis + Claude technical review fixes — see [VERDICT.MD](file:///Users/rohansmac/Documents/projects/insurance-fraud/VERDICT.MD))  
 **Date Locked:** 27 December 2026  
 **Integrity Rule:** Zero fabricated numbers, citations, DOIs, or dataset counts. Every unverified external/raw-data detail carries `[VERIFY]` until resolved in Phase 0.
 
@@ -21,7 +21,7 @@
 | **Lit-2** | Yoo, Shin & Kyeong (2023). *Medicare Fraud Detection Using Graph Analysis: A Comparative Study of Machine Learning and Graph Neural Networks*. *IEEE Access*, 11, 88278–88294. DOI: `10.1109/ACCESS.2023.3305962` | Justifies mandatory **B2+ (ML + graph centrality)** baseline | **Verified** |
 | **Lit-3** | Curtis et al. (2025). *A review of distinct machine learning classifiers for healthcare fraud detection*. *Journal of Big Data*, 12, 238. DOI: `10.1186/s40537-025-01295-3` | Recent healthcare fraud survey framing | **Verified** |
 | **Lit-4** | Lu et al. (2023). *Health insurance fraud detection by using an attributed heterogeneous information network with a hierarchical attention mechanism* (MHAMFD). *BMC Med. Inform. Decis. Mak.*, 23, 62. DOI: `10.1186/s12911-023-02152-0` | Prior HIN fraud baseline context | **Verified** |
-| **Lit-5** | Hong et al. (2024). *Health insurance fraud detection based on multi-channel heterogeneous graph structure learning* (MHGSL). *Heliyon*, 10, e30045. DOI: `10.1016/j.heliyon.2024.e30045` | Prior multi-channel HIN context | **Verified** |
+| **Lit-5** | Hong et al. (2024). *Health insurance fraud detection based on multi-channel heterogeneous graph structure learning* (MHGSL). *Heliyon*, 10, e30045. DOI: `10.1016/j.heliyon.2024.e30045` | Prior multi-channel HIN context | **DOI verified** *(recheck full PDF metadata `[VERIFY]`)* |
 | **Lit-6** | Li, Zhang & Zhang (2023). *Heterogeneous Temporal Graph Neural Network Explainer* (**HTGExplainer**). *CIKM '23*, 1298–1307. DOI: `10.1145/3583780.3614909` | Direct inspiration for Level-1 temporal-heterogeneous explainer | **Verified** |
 | **Lit-7** | Foundational methods: **HGT** (Hu et al., *WWW '20*, `10.1145/3366423.3380027`), **TGN** (Rossi et al., `arXiv:2006.10637`), **GNNExplainer** (Ying et al., `arXiv:1903.03894`), **PGExplainer** (Luo et al., `arXiv:2011.04573`); plus **HAN**, **R-GCN**, **DySAT**, **GraphSAGE**, **GAT**, **Focal Loss**, **nnPU**, **Integrated Gradients**, **GraphFramEx** | Architectural, loss, and XAI building blocks | Primary publisher metadata check before submission **`[VERIFY BibTeX]`** |
 
@@ -110,6 +110,8 @@ For provider $p$ in window $(t - W, t]$, let $C_t(p)$, $B_t(p)$, and $Phy_t(p)$ 
 | `has_procedure` | $(C, \text{has\_procedure}, Pr)$ | Slot `1–6`, `is_primary`, IDF weight (train $\le t$) | Reified core; cap/down-weight hub codes |
 | `co_bills_phy` *(shortcut)* | $(P, \text{co\_bills\_phy}, Phy)$ | Causal count $\le t$, IP ratio, recency, role-swap count | Enables **2-layer** $P \leftrightarrow Phy \leftrightarrow P'$ passing |
 | `shares_bene` *(shortcut)* | $(P, \text{shares\_bene}, B)$ | Causal visit count $\le t$, min gap, recency | Enables **2-layer** $P \leftrightarrow B \leftrightarrow P'$ passing |
+| `co_codes_diag` *(shortcut)* | $(P, \text{co\_codes\_diag}, D)$ | Causal count $\le t$, IDF weight (train $\le t$), recency | Enables **2-layer** $P \leftrightarrow D \leftrightarrow P'$ template-reuse passing; cap hub codes (`top-K` / IDF threshold) |
+| `co_codes_proc` *(shortcut)* | $(P, \text{co\_codes\_proc}, Pr)$ | Causal count $\le t$, IDF weight (train $\le t$), recency | Enables **2-layer** $P \leftrightarrow Pr \leftrightarrow P'$ passing; cap hub codes |
 
 **Key Metapaths (for HAN baseline, motifs, & explanations):** $P\text{--}B\text{--}P$, $P\text{--}Phy\text{--}P$, $P\text{--}C\text{--}D$, $P\text{--}C\text{--}Pr$, $P\text{--}D\text{--}P$, $P\text{--}Pr\text{--}P$, $Phy\text{--}B\text{--}Phy$, $B\text{--}C\text{--}\{D,Pr\}$.
 
@@ -123,7 +125,7 @@ Explicitly separate three timestamps: (1) **service time** (`ClaimStartDt`, `Cla
 | :--- | :--- | :--- | :--- |
 | **Regime A (Primary)** | `max(ClaimEndDt, DischargeDt)` (OP: `ClaimEndDt`) | All end-of-service fields (`reimb`, `LOS`, codes) | Prevents leaking payout/LOS before service ends |
 | **Regime A+30d (Sensitivity)** | Regime A + 30 days | Same as A, delayed | Simulates unobserved claims-processing/adjudication lag |
-| **Regime B (Stress Test)** | `ClaimStartDt` / `AdmissionDt` | Masks `ClaimEndDt`, `DischargeDt`, final payout/LOS | Simulates online open-claim screening at intake |
+| **Regime B (Stress Test)** | `ClaimStartDt` / `AdmissionDt` | **Intake-only fields:** retain only `Provider`, `Bene_ID`, `AttendingPhysician`, `is_inpatient`, start/admission date, prior history, and `ClmAdmitDiagnosisCode` *only if present* `[VERIFY]`. **Mask** `ClaimEndDt`, `DischargeDt`, `InscClaimAmtReimbursed`, `DeductibleAmtPaid`, `LOS`, `OperatingPhysician`, `ClmProcedureCode_*`, and final `ClmDiagnosisCode_*` (unless proven assigned at intake `[VERIFY]`) | Simulates strict online open-claim screening at intake without post-admission leakage |
 
 - **Snapshot Partitioning (Primary):** Monthly ($\Delta w = 30$ days; ablate 14d bi-weekly & 90d quarterly). Spatial message passing runs over a rolling-active window $W \in \{1, 3\}$ months (prevents hub bloat) while the `GRU` carries historical state across all prior months $1 \dots t$.
 - **Early-Detection Horizons:**
@@ -136,7 +138,7 @@ Explicitly separate three timestamps: (1) **service time** (`ClaimStartDt`, `Cla
 
 ### 3.1 Primary Model: `E-THGN` (`2-Layer Edge-Aware HGT + GRU`)
 
-**Why `HGT + GRU` first?** On ~5,410 providers and ~13 months `[VERIFY]`, a lean `GRU` over monthly `HGT` embeddings prevents Transformer overfitting, handles variable-length/inactive histories cleanly, and trains rapidly across 5 folds × 5 seeds. Larger variants (`HGT + Causal Transformer`, `HGT + TGN`) are reserved as **Phase-2 comparative models (`P2`, `P3`)** once baselines and `P1` are locked.
+**Why `HGT + GRU` only (tightened scope)?** On ~5,410 providers and ~13 months `[VERIFY]`, a lean `GRU` over monthly `HGT` embeddings prevents Transformer/TGN overfitting, handles variable-length/inactive histories cleanly, and keeps compute tractable for one focused paper. (`HGT + Causal Transformer` and `HGT + TGN` are deferred to **future work**, not included in this manuscript.)
 
 ```mermaid
 flowchart LR
@@ -145,7 +147,7 @@ flowchart LR
     C --> D["2-Layer Edge-Aware HGT<br/>Relation-Specific Attn + Edge Attrs<br/>(Phase 2: Alt Trans / TGN)"]
     D --> E["Provider GRU Memory<br/>s_{p,t} = GRU(s_{p,t-1}, [h_p || x_p || dt || act])"]
     E --> F["Risk Head (MLP + Sigmoid)<br/>Focal / Weighted BCE + Calib."]
-    D --> G["Level-1 Structural XAI<br/>HTGExplainer / Hetero-PGExplainer<br/>+ GNNExplainer Cross-Check"]
+    D --> G["Level-1 Structural XAI<br/>Hetero-PGExplainer / HTGExplainer<br/>+ GNNExplainer Cross-Check"]
     E --> H["Level-2 Temporal/Feature XAI<br/>Causal Window Occlusion + IG/SHAP"]
     G --> I["SIU Audit Case Card<br/>(Triage Signal Only)"]
     H --> I
@@ -170,7 +172,7 @@ flowchart LR
 > **Core Rule:** Raw attention weights are **not** causal explanations. Use HGT/HAN attention strictly as auxiliary internal diagnostics; validate every claim with perturbation-based fidelity and random-subgraph baselines.
 
 - **Level 1 — Structural / Subgraph (*Who & How?*):**
-  - Primary scalable explainer: **HTGExplainer-style / Hetero-PGExplainer** (deep neural re-parameterization with heterogeneous + temporal edge embeddings, inspired by Li et al., CIKM 2023) trained on the frozen `E-THGN`.
+  - Primary scalable explainer (guaranteed fallback): **Hetero-PGExplainer** trained on the frozen `E-THGN`, upgrading to **HTGExplainer-style** heterogeneous + temporal edge re-parameterization (Li et al., CIKM 2023) *if* adaptation to `2L Edge-HGT + GRU` proves clean and stable within budget.
   - Per-instance cross-check: **Hetero-GNNExplainer** on sampled case studies.
   - Enforce **connectivity** and **edge budget** ($|\mathcal{E}_p^{\text{exp}}| \le B_{\max}$, e.g. 15–30 edges) naming implicated `Physician`, `Beneficiary`, and `(Diagnosis, Procedure)` nodes.
 - **Level 2 — Temporal / Feature (*When & What Changed?*):**
@@ -204,30 +206,39 @@ flowchart LR
 | **B3** | Static Homogeneous GraphSAGE & GAT | Projected `P–P` graph $\le t_{\text{cut}}$ (tests heterogeneity) |
 | **B4** | Static Heterogeneous R-GCN & HAN | Full HIN collapsed $\le t_{\text{cut}}$ (tests temporality & HGT) |
 | **B5** | Temporal Homogeneous TGN / DySAT | Dynamic homogeneous stream/snapshots (tests heterogeneity + time) |
-| **P1** | **E-THGN (`2L Edge-HGT + GRU`) [PRIMARY]** | Claim-reified + causal shortcuts, monthly snapshots, Focal/wBCE |
-| **P2** | `E-THGN-Trans` *(Phase-2 comparator)* | HGT + Causal Self-Attention (DySAT-style) |
-| **P3** | `E-THGN-TGN` *(Phase-2 comparator)* | Continuous-time event-stream Hetero-TGN (truncated BPTT) |
+| **P1** | **E-THGN (`2L Edge-HGT + GRU`) [PRIMARY]** | Claim-reified + causal shortcuts (`P–Phy`, `P–B`, `P–D`, `P–Pr`), monthly snapshots, Focal/wBCE |
+
+*(Out-of-scope / future work: `HGT + Causal Transformer` and continuous-time `HGT + TGN` are dropped from this manuscript to keep evaluation rigorous and tractable.)*
 
 ### 4.3 Metrics & Statistical Validation
 
-**Exclude Accuracy as a headline metric.** Report `mean ± std`, **10,000-resample paired bootstrap 95% CIs over providers**, and paired significance tests (DeLong for ROC-AUC; paired permutation/bootstrap for PR-AUC; Wilcoxon across folds) with **Holm–Bonferroni correction**.
+**Exclude Accuracy as a headline metric.** Because a two-sided Wilcoxon signed-rank test on $n = 5$ folds has a minimum possible $p = 0.0625$, **do not use fold-level Wilcoxon tests**. Instead, **average each provider's out-of-fold probability predictions across the 5 random seeds**, then run **10,000-resample paired bootstrap 95% CIs** over all providers $p \in \mathcal{V}^P$ (plus DeLong test for ROC-AUC), using **Holm–Bonferroni correction** for secondary pairwise comparisons.
 
 | Category | Metric (Exact Definition) |
 | :--- | :--- |
 | **Ranking** | **PR-AUC / Average Precision** *(headline; explicitly `average_precision_score`, note no-skill = prevalence)*, **ROC-AUC** |
 | **Calibration & Thresholded** | **Brier Score**, **ECE** (10 bins); **F1 (fraud & macro)**, **MCC**, Precision, Recall at **val-chosen $\theta^*$** |
 | **Auditor Queue** | **Precision@K, Recall@K, Lift@K** ($K \in \{1\%, 5\%, 10\%\}$ & absolute $\{25, 50\}$ `[adjust post-audit]`); **Synthetic Reimb. Captured@K** *(synthetic units only)* |
-| **Early Detection** | **AUEC** (trapezoidal PR-AUC across $\Delta T \in \{1,2,3,6,9,12\}$ mo); **Alert Rule** = first snapshot with $\hat{y}_{p,t} \ge \theta^*$ for **2 consecutive snapshots** ($\theta^*$ fixed at val FPR); **Time-to-First-Alert** ($D_{\text{obs}} = T_p^* - t_p^0$, reported *with* % missed & false-alarm rate); **Earliness Score** ($\text{ES} = \frac{1}{N^+}\sum_{p\in\text{detected}}(1 - \frac{T_p^* - t_p^0}{t_{\text{end}} - t_p^0})$, missed = 0); **Alert Flip Rate** |
+| **Early Detection** | **AUEC** (trapezoidal PR-AUC across $\Delta T \in \{1,2,3,6,9,12\}$ mo); **Alert Rule** = first snapshot with $\hat{y}_{p,t} \ge \theta^*$ for **2 consecutive snapshots** ($\theta^*$ fixed at val FPR) for **$\Delta T \ge 2$ months** *(for $\Delta T = 1$ month, 2 consecutive snapshots is impossible — report single-snapshot $r = 1$ separately alongside $r = 1$ sensitivity across all horizons)*; **Time-to-First-Alert** ($D_{\text{obs}} = T_p^* - t_p^0$, reported *with* % missed & false-alarm rate); **Earliness Score** ($\text{ES} = \frac{1}{|P^+_{\text{elig}}|}\sum_{p\in\text{detected}}(1 - \frac{T_p^* - t_p^0}{t_{\text{end}} - t_p^0})$, missed = 0, **computed strictly over eligible positives with $t_p^0 < t_{\text{end}}$ to avoid division by zero; report excluded count**); **Alert Flip Rate** |
 | **Explainability** | **$Fidelity+ = f(\mathcal{G})_c - f(\mathcal{G}\setminus S)_c$** (higher better), **$Fidelity- = f(\mathcal{G})_c - f(S)_c$** (lower better), **Characterization Score**, **Sparsity** $= 1 - |S|/|E(\mathcal{G})|$, **Fidelity–Sparsity curves**, **seed stability**, always benchmarked against **equal-size random subgraphs** |
 | **Systems** | Wall-clock train/inference time, peak VRAM, parameter count (`HGTLoader` fanout `[15, 10]` caps on 16–24 GB GPU) |
 
-**Pre-Registered Success Criteria:** Claim `P1` outperforms non-graph baselines at horizon $\Delta T = 3$ months *only* if the 95% paired bootstrap CI of $\Delta\text{PR-AUC}$ (vs. **B2+**) excludes zero. Report candidly wherever simpler models match or beat `P1`.
+**Pre-Registered Primary Success Criterion (One Primary Test):** Claim **`P1` outperforms `B2+` (XGBoost + causal graph centrality & motif features) at $\Delta T = 3$ months** *only* if the 95% paired bootstrap CI of $\Delta\text{PR-AUC}(\text{P1} - \text{B2+})$ over out-of-fold seed-averaged provider predictions excludes zero. *(Separately report `P1` vs. pure tabular `B2` as a secondary check.)* Report candidly wherever simpler models match or beat `P1`.
 
-### 4.4 Ablations & Controlled Stress Tests
+### 4.4 Core Ablations & Controlled Stress Tests (Tightened Scope)
 
-1. **Component Ablations (fixed splits/seeds):** (A1) Remove `GRU` (static cumulative); (A2) Remove `Phy` nodes & `co_bills_phy`; (A3) Remove `B` nodes & `shares_bene`; (A4) Remove `D`/`Pr` nodes; (A5) Add inductive XAI-regularized edge gate ($\lambda_1, \lambda_2, \lambda_3$); (A6) Remove claim reification (direct multi-edges) vs. pure 4-layer claim-reified without shortcuts; (A7) Remove dynamic tabular deltas $\mathbf{x}_p^{(t)}$; (A8) Loss swap (unweighted BCE / weighted BCE / Focal / `nnPU`); (A9) Beneficiary attributes OFF vs. ON (chronic flags + demographics); (A10) Windowing (14d / 30d / 90d; $W=1$ vs. $3$); (A11) Visibility regime (Regime A vs. A+30d vs. B).
-2. **Motif-Injection Benchmark (Separate Track — Carries the Word "Coordinated"):** Inject §1.3 motifs into copies of the graph at varied ring size, intensity, and onset month, **paired with matched legitimate look-alike clusters** (e.g., normal referral networks). **Train on a subset of motif variants and hold out unseen variants** to prevent generator memorization. Measure motif detection, **true detection delay from onset**, and explainer **edge Precision / Recall / IoU**. Report strictly separate from Data-1 results.
-3. **Robustness Stress Tests:** Random `Physician` ID dropout (10%, 25%, 50%); simulated delayed-audit label noise (flip 5%, 10%, 20% of positive train labels to negative).
+1. **Five Core Ablations (fixed 5-fold split, 3 seeds for ablations / 5 seeds for headline table):**
+   - **A1:** Remove `GRU` (static cumulative HIN) — tests temporal memory.
+   - **A2:** Remove `Phy` nodes & `co_bills_phy` — tests physician collusion signal.
+   - **A3:** Remove `B` nodes & `shares_bene` — tests shared-beneficiary signal.
+   - **A9:** Beneficiary attributes OFF vs. ON (chronic flags + demographics) — tests untimestamped-flag leakage & proxy bias.
+   - **A11:** Visibility regime comparison (**Regime A** vs. **Regime A+30d** vs. **Regime B** strict intake-only).
+   *(Deferred to compact supplement only if compute permits: Focal vs. wBCE + `nnPU`, inductive MLP edge gate, pure 4-layer vs. shortcuts, window width $W$, and code-node removal.)*
+2. **Motif-Injection Benchmark (Separate Track — Carries the Word "Coordinated"):**
+   - **Table-Level Injection First:** Inject §1.3 motifs directly into copies of the **raw claim tables** *before* feature engineering, motif extraction, and graph construction, so **B2+**, static GNNs, and **P1** receive the exact same modified data.
+   - **Clean Label Definition:** Create a dedicated binary target $y_p^{\text{motif}} \in \{0, 1\}$. Inject coordinated motifs **only into originally unflagged (`PotentialFraud = No`) providers** ($y_p^{\text{motif}} = 1$), pair with **matched legitimate look-alike clusters** (e.g., normal referral networks) on separate unflagged providers ($y_p^{\text{motif}} = 0$), and **exclude originally flagged `PotentialFraud = Yes` providers** from motif-injection evaluation so ambiguous real labels never contaminate ground truth.
+   - **Anti-Memorization Split:** Train on a subset of motif generator variants and hold out unseen variants (varied ring size, intensity, onset month). Measure motif detection, **true detection delay from onset**, and explainer **edge Precision / Recall / IoU**. Report strictly separate from Data-1 benchmark results.
+3. **Robustness Stress Tests (Headline Model Only):** Random `Physician` ID dropout (10%, 25%, 50%); simulated delayed-audit label noise (flip 5%, 10%, 20% of positive train labels to negative).
 
 ---
 
@@ -245,7 +256,7 @@ flowchart LR
 
 1. **Leakage-Controlled Temporal HIN Formulation:** A claim-reified + causal-shortcut heterogeneous graph preserving multi-way interactions and physician roles without `NULL` hubs, entity-ID memorization, or future-edge leakage.
 2. **Audit-Realistic Early-Detection Protocol:** Three visibility regimes (end-of-service, +30d lag, open-claim), online-deployable horizons ($\Delta T$, $t_{\text{cal}}$, first-$n$), and mandatory comparison against **centrality/motif-augmented XGBoost (B2+)**.
-3. **Lightweight Coupled Architecture Under Imbalance:** Edge-aware `2L-HGT + GRU` benchmarked systematically against static/homogeneous baselines, `HGT+Transformer`, `HGT+TGN`, Focal Loss, weighted BCE, and `nnPU` sensitivity.
+3. **Lightweight Coupled Architecture Under Imbalance:** Edge-aware `2L-HGT + GRU` benchmarked systematically against linear, boosted, centrality-augmented boosted, static homogeneous/heterogeneous, and temporal homogeneous baselines.
 4. **Faithfulness-Validated Two-Level Explainability:** Parameterized temporal-heterogeneous subgraph attribution paired with occlusion-verified behavioral shifts and SIU Audit Case Cards—audited against equal-size random subgraphs.
 5. **Controlled Motif-Injection Benchmark with Look-Alikes:** Reproducible code benchmark directly testing coordinated-pattern detection, true onset delay, and edge-recovery IoU without overclaiming labels on Data-1.
 
@@ -269,7 +280,7 @@ flowchart LR
 src/
   data/      # audit_schema.py, preprocess.py (vertical union), splits.py, graph_builder.py
   features/  # causal_stats.py, motifs.py, null_models.py (degree-preserving randomization)
-  models/    # baselines_tabular.py (B0-B2+), baselines_gnn.py (B3-B5), ethgn.py (P1), variants.py (P2-P3)
+  models/    # baselines_tabular.py (B0-B2+), baselines_gnn.py (B3-B5), ethgn.py (P1)
   explain/   # htg_pg_explainer.py, gnn_explainer_check.py, temporal_occlusion.py, case_card.py
   eval/      # metrics.py, stats_tests.py (bootstrap/DeLong/Holm), motif_injector.py, stress_tests.py
 configs/     # YAML specs for every horizon, regime, fold, seed, and Optuna space
@@ -281,6 +292,6 @@ tests/       # unit tests asserting zero NULL hubs, zero future edges, zero prov
 | **0** | Download Data-1, SHA-256, `audit_schema.py`, inspect `Repo-1` commit & `Lit-1` PDF | All `[VERIFY]` data/schema tags cleared; unit tests green |
 | **1** | Lock splits JSON + causal feature pipeline + **B0, B1, B2, B2+** | Complete benchmark table across all horizons (Regime A) |
 | **2** | Static & homogeneous GNN baselines (**B3, B4, B5**) with equal Optuna budget | Matched CV logs + runtime/VRAM profiles |
-| **3** | Primary **P1 (`2L Edge-HGT + GRU`)** + ablations (A1–A11) + optional **P2/P3** | 5×5 CV results, calibration (Brier/ECE), Regime A/A+30d/B |
-| **4** | Two-level XAI + **motif-injection benchmark** + dropout/label-noise tests | Fidelity–Sparsity curves vs. random, IoU, SIU Case Cards |
-| **5** | Statistical tests (10k bootstrap, Holm–Bonferroni) + manuscript drafting | Zero `TBD`/`[VERIFY]` placeholders; Springer package ready |
+| **3** | Primary **P1 (`2L Edge-HGT + GRU`)** + 5 core ablations (**A1, A2, A3, A9, A11**) | 5×5 CV headline + 3-seed ablations, calibration, Regime A/A+30d/B |
+| **4** | Two-level XAI (PGExplainer/occlusion + optional HTGExplainer) + **table-level motif-injection benchmark** + dropout/label-noise tests | Fidelity–Sparsity curves vs. random, IoU, SIU Case Cards |
+| **5** | Out-of-fold seed-averaged paired bootstrap (10k) + DeLong + Holm–Bonferroni + manuscript drafting | Zero `TBD`/`[VERIFY]` placeholders; Springer package ready |
