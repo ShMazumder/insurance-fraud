@@ -243,7 +243,11 @@ def run_ethgn_experiment(
                 oof_h[h][s_i, te_idx] = pt
                 val_f1_thrs[h].append(select_best_f1_threshold(y_all[va_idx], pv))
 
-            print(f"[{run_name}] fold={f_id} seed={seed} best_val_AP@3m={best_ap:.4f}", flush=True)
+            print(
+                f"[{run_name}] fold={f_id} seed={seed} ({s_i+1}/{len(seeds)}) "
+                f"best_val_AP@3m={best_ap:.4f} | elapsed={time.time()-t_start:.1f}s",
+                flush=True,
+            )
 
         del b_tr, b_va, b_te, tr_graphs, va_graphs, te_graphs
         if torch.cuda.is_available():

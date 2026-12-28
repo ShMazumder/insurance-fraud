@@ -502,6 +502,17 @@ def _run_temporal_homog(
     return res
 
 
+def _fmt_sec(sec: float) -> str:
+    sec = max(0.0, float(sec))
+    h, rem = divmod(int(round(sec)), 3600)
+    m, s = divmod(rem, 60)
+    if h > 0:
+        return f"{h}h{m:02d}m{s:02d}s"
+    if m > 0:
+        return f"{m}m{s:02d}s"
+    return f"{sec:.1f}s"
+
+
 def main(config_path: str = "configs/base.yaml", horizons: list[int] | None = None, seeds: list[int] | None = None) -> None:
     cfg = yaml.safe_load(Path(config_path).read_text())
     pdir = Path(cfg["data"]["processed_dir"])
@@ -525,12 +536,41 @@ def main(config_path: str = "configs/base.yaml", horizons: list[int] | None = No
 
     t0 = time.time()
     all_gnn: dict[str, dict[int, np.ndarray]] = {}
-    all_gnn["B3_GraphSAGE"] = _run_static_homog(claims_r, bene, labels, splits, "sage", horizons, seeds, device)
-    all_gnn["B3_GAT"] = _run_static_homog(claims_r, bene, labels, splits, "gat", horizons, seeds, device)
-    all_gnn["B4_RGCN"], all_gnn["B4_HAN"] = _run_static_hetero_pair(
-        claims, bene, labels, splits, horizons, seeds, regime, device, oof_dir=oof_dir
-    )
-    all_gnn["B5_TempHomog"] = _run_temporal_homog(claims, bene, labels, splits, horizons, seeds, regime, device)
+
+    def _run_or_load(key: str, fn):
+        p = oof_dir / f"partial_{key}_regime_{regime}.npz"
+        if p.exists():
+            d = np.load(p)
+            print(f"[{key}] REUSED cached {p}", flush=True)
+            return {h: d[f"h{h}m"] for h in horizons}
+        ts = time.time()
+        print(f"[{key}] started (elapsed={_fmt_sec(ts - t0)})...", flush=True)
+        out = fn()
+        np.savez_compressed(p, providers=np.array(providers), y=y_all, **{f"h{h}m": out[h] for h in horizons})
+        print(f"[{key}] finished in {_fmt_sec(time.time() - ts)} (total elapsed={_fmt_sec(time.time() - t0)})", flush=True)
+        return out
+
+    all_gnn["B3_GraphSAGE"] = _run_or_load("B3_GraphSAGE", lambda: _run_static_homog(claims_r, bene, labels, splits, "sage", horizons, seeds, device))
+    all_gnn["B3_GAT"] = _run_or_load("B3_GAT", lambda: _run_static_homog(claims_r, bene, labels, splits, "gat", horizons, seeds, device))
+
+    p_b4_r = oof_dir / f"partial_B4_RGCN_regime_{regime}.npz"
+    p_b4_h = oof_dir / f"partial_B4_HAN_regime_{regime}.npz"
+    if p_b4_r.exists() and p_b4_h.exists():
+        dr, dh = np.load(p_b4_r), np.load(p_b4_h)
+        all_gnn["B4_RGCN"] = {h: dr[f"h{h}m"] for h in horizons}
+        all_gnn["B4_HAN"] = {h: dh[f"h{h}m"] for h in horizons}
+        print(f"[B4_RGCN & B4_HAN] REUSED cached partials", flush=True)
+    else:
+        ts = time.time()
+        print(f"[B4_RGCN & B4_HAN] started (elapsed={_fmt_sec(ts - t0)})...", flush=True)
+        all_gnn["B4_RGCN"], all_gnn["B4_HAN"] = _run_static_hetero_pair(
+            claims, bene, labels, splits, horizons, seeds, regime, device, oof_dir=oof_dir
+        )
+        np.savez_compressed(p_b4_r, providers=np.array(providers), y=y_all, **{f"h{h}m": all_gnn["B4_RGCN"][h] for h in horizons})
+        np.savez_compressed(p_b4_h, providers=np.array(providers), y=y_all, **{f"h{h}m": all_gnn["B4_HAN"][h] for h in horizons})
+        print(f"[B4_RGCN & B4_HAN] finished in {_fmt_sec(time.time() - ts)} (total elapsed={_fmt_sec(time.time() - t0)})", flush=True)
+
+    all_gnn["B5_TempHomog"] = _run_or_load("B5_TempHomog", lambda: _run_temporal_homog(claims, bene, labels, splits, horizons, seeds, regime, device))
 
     summary: dict[str, Any] = {"regime": regime, "device": str(device), "runtime_sec": round(time.time() - t0, 2), "horizons": {}, "auec": {}}
     for h in horizons:
@@ -542,9 +582,9 @@ def main(config_path: str = "configs/base.yaml", horizons: list[int] | None = No
         )
         summary["horizons"][str(h)] = {m: compute_classification_metrics(y_all, all_gnn[m][h]) for m in all_gnn}
     for m in all_gnn:
-        summary["auec"][m] = compute_auec(horizons, [summary["horizons"][str(h)]["models" if False else m]["pr_auc"] for h in horizons])
+        summary["auec"][m] = compute_auec(horizons, [summary["horizons"][str(h)][m]["pr_auc"] for h in horizons])
     (adir / f"baselines_gnn_regime_{regime}.json").write_text(json.dumps(summary, indent=2))
-    print(f"Saved Phase 2 GNN baselines in {summary['runtime_sec']}s -> {adir / f'baselines_gnn_regime_{regime}.json'}")
+    print(f"Saved Phase 2 GNN baselines in {_fmt_sec(summary['runtime_sec'])} -> {adir / f'baselines_gnn_regime_{regime}.json'}", flush=True)
 
 
 if __name__ == "__main__":
