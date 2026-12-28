@@ -18,6 +18,7 @@ import torch
 import torch.nn.functional as F
 import yaml
 from sklearn.metrics import average_precision_score
+from torch.utils.checkpoint import checkpoint as grad_checkpoint
 
 from src.data.splits import load_splits
 from src.data.temporal_snapshots import build_monthly_bundle
@@ -76,12 +77,27 @@ def run_ethgn_experiment(
     lr: float = 1.5e-3,
     hidden_dim: int = 64,
     gru_dim: int = 64,
-    spatial_window_months: int = 3,
+    spatial_window_months: int = 1,
     out_dir: Path = Path("artifacts"),
     save_checkpoints: bool = False,
     device_str: str | None = None,
+    use_amp: bool = True,
+    use_grad_checkpoint: bool = True,
 ) -> dict[str, Any]:
+    out_json = out_dir / f"{run_name}.json"
+    if out_json.exists():
+        print(f"SKIP [{run_name}] — already completed ({out_json})", flush=True)
+        return json.loads(out_json.read_text())
+
     device = torch.device(device_str or ("cuda" if torch.cuda.is_available() else "cpu"))
+    amp_enabled = bool(use_amp and device.type == "cuda")
+    if device.type == "cuda":
+        torch.cuda.reset_peak_memory_stats(device)
+    print(
+        f"START [{run_name}] device={device} W={spatial_window_months}m amp={amp_enabled} "
+        f"grad_ckpt={use_grad_checkpoint} hidden={hidden_dim} epochs={epochs} seeds={len(seeds)}",
+        flush=True,
+    )
     providers = labels["Provider"].astype(str).tolist()
     p_map = {p: i for i, p in enumerate(providers)}
     y_all = labels["y"].to_numpy(dtype=np.float32)
@@ -136,10 +152,11 @@ def run_ethgn_experiment(
             traj_sum = np.zeros((N_p, T), dtype=np.float64)
         t0_global[te_idx] = b_te.t0_month_idx[te_idx]
 
-        # Move snapshots to device
-        tr_graphs = [g.to(device) for g in b_tr.graphs]
-        va_graphs = [g.to(device) for g in b_va.graphs]
-        te_graphs = [g.to(device) for g in b_te.graphs]
+        # Keep snapshot graphs on CPU RAM and stream one snapshot at a time to GPU
+        # (prevents 14+ GiB VRAM blowup from holding all 12 HGTConv graphs at once!)
+        tr_graphs_cpu = b_tr.graphs
+        va_graphs_cpu = b_va.graphs
+        te_graphs_cpu = b_te.graphs
         x_tr_t, dt_tr_t, act_tr_t = b_tr.x_p_seq.to(device), b_tr.dt_seq.to(device), b_tr.active_seq.to(device)
         x_va_t, dt_va_t, act_va_t = b_va.x_p_seq.to(device), b_va.dt_seq.to(device), b_va.active_seq.to(device)
         x_te_t, dt_te_t, act_te_t = b_te.x_p_seq.to(device), b_te.dt_seq.to(device), b_te.active_seq.to(device)
@@ -153,6 +170,7 @@ def run_ethgn_experiment(
 
         for s_i, seed in enumerate(seeds):
             _set_seed(seed)
+            t_run = time.time()
             model = ETHGN(
                 metadata=b_tr.metadata,
                 node_in_dims=b_tr.node_in_dims,
@@ -165,48 +183,68 @@ def run_ethgn_experiment(
             static_head = torch.nn.Linear(hidden_dim + b_tr.prov_tab_dim, 1).to(device) if not use_gru else None
             params = list(model.parameters()) + (list(static_head.parameters()) if static_head is not None else [])
             opt = torch.optim.AdamW(params, lr=lr, weight_decay=1e-4)
-            crit = FocalLossWithLogits(alpha_pos=0.75, gamma=2.0) if loss_type == "focal" else None
+            scaler_amp = torch.cuda.amp.GradScaler(enabled=amp_enabled)
 
-            def _forward_logits(graphs, x_s, dt_s, act_s):
-                h_seq = torch.stack([model.encode_snapshot(g.x_dict, g.edge_index_dict) for g in graphs], dim=1)
+            def _encode_one_cpu_graph(g_cpu):
+                g_gpu = g_cpu.to(device, non_blocking=False)
+                x_d = g_gpu.x_dict
+                ei_d = g_gpu.edge_index_dict
+                if use_grad_checkpoint and model.training:
+                    # Pack tensors positionally for checkpointing
+                    nt_keys = list(x_d.keys())
+                    et_keys = list(ei_d.keys())
+                    x_vals = [x_d[k] for k in nt_keys]
+                    ei_vals = [ei_d[k] for k in et_keys]
+                    def _fn(*tensors):
+                        xd = {k: tensors[i] for i, k in enumerate(nt_keys)}
+                        eid = {k: tensors[len(nt_keys) + j] for j, k in enumerate(et_keys)}
+                        return model.encode_snapshot(xd, eid)
+                    return grad_checkpoint(_fn, *x_vals, *ei_vals, use_reentrant=False)
+                return model.encode_snapshot(x_d, ei_d)
+
+            def _forward_logits(graphs_cpu, x_s, dt_s, act_s):
+                h_list = []
+                for g_cpu in graphs_cpu:
+                    h_list.append(_encode_one_cpu_graph(g_cpu))
+                h_seq = torch.stack(h_list, dim=1)
                 if use_gru:
                     return model.forward_sequence(h_seq, x_s, dt_s, act_s)
-                # Ablation A1: static cumulative HIN head (no temporal GRU)
                 return static_head(torch.cat([h_seq, x_s], dim=-1)).squeeze(-1)
 
             best_ap, best_state, best_sh = -1.0, None, None
+            mask_tr = torch.tensor(b_tr.months_since_t0[tr_idx] >= 0, dtype=torch.float32, device=device)
+            tgt = y_t[tr_idx].unsqueeze(1).expand(-1, T)
             for ep in range(epochs):
                 model.train()
                 if static_head is not None:
                     static_head.train()
-                opt.zero_grad()
-                logits_seq = _forward_logits(tr_graphs, x_tr_t, dt_tr_t, act_tr_t)
-                # Multi-horizon causal supervision over valid provider prefixes
-                mask_tr = torch.tensor(b_tr.months_since_t0[tr_idx] >= 0, dtype=torch.float32, device=device)
-                tgt = y_t[tr_idx].unsqueeze(1).expand(-1, T)
-                if loss_type == "focal":
-                    # Weighted mean over observed steps
-                    bce = F.binary_cross_entropy_with_logits(logits_seq[tr_idx_t], tgt, reduction="none")
-                    p = torch.sigmoid(logits_seq[tr_idx_t])
-                    pt = torch.where(tgt == 1, p, 1.0 - p)
-                    alpha = torch.where(tgt == 1, 0.75, 0.25)
-                    per_elem = alpha * ((1.0 - pt) ** 2.0) * bce * mask_tr
-                    loss = per_elem.sum() / mask_tr.sum().clamp(min=1.0)
-                else:
-                    bce = F.binary_cross_entropy_with_logits(
-                        logits_seq[tr_idx_t], tgt, pos_weight=torch.tensor(pos_w, device=device), reduction="none"
-                    )
-                    loss = (bce * mask_tr).sum() / mask_tr.sum().clamp(min=1.0)
-                loss.backward()
+                opt.zero_grad(set_to_none=True)
+                with torch.amp.autocast(device_type=device.type, dtype=torch.float16, enabled=amp_enabled):
+                    logits_seq = _forward_logits(tr_graphs_cpu, x_tr_t, dt_tr_t, act_tr_t)
+                    if loss_type == "focal":
+                        bce = F.binary_cross_entropy_with_logits(logits_seq[tr_idx_t], tgt, reduction="none")
+                        p = torch.sigmoid(logits_seq[tr_idx_t])
+                        pt = torch.where(tgt == 1, p, 1.0 - p)
+                        alpha = torch.where(tgt == 1, 0.75, 0.25)
+                        per_elem = alpha * ((1.0 - pt) ** 2.0) * bce * mask_tr
+                        loss = per_elem.sum() / mask_tr.sum().clamp(min=1.0)
+                    else:
+                        bce = F.binary_cross_entropy_with_logits(
+                            logits_seq[tr_idx_t], tgt, pos_weight=torch.tensor(pos_w, device=device), reduction="none"
+                        )
+                        loss = (bce * mask_tr).sum() / mask_tr.sum().clamp(min=1.0)
+                scaler_amp.scale(loss).backward()
+                scaler_amp.unscale_(opt)
                 torch.nn.utils.clip_grad_norm_(params, 2.0)
-                opt.step()
+                scaler_amp.step(opt)
+                scaler_amp.update()
 
                 if (ep + 1) % 5 == 0 or ep == epochs - 1:
                     model.eval()
                     if static_head is not None:
                         static_head.eval()
-                    with torch.no_grad():
-                        lv = _forward_logits(va_graphs, x_va_t, dt_va_t, act_va_t).cpu().numpy()
+                    with torch.no_grad(), torch.amp.autocast(device_type=device.type, dtype=torch.float16, enabled=amp_enabled):
+                        lv = _forward_logits(va_graphs_cpu, x_va_t, dt_va_t, act_va_t).float().cpu().numpy()
                     ap = float(average_precision_score(y_all[va_idx], lv[va_idx, h3_va_t]))
                     if ap > best_ap:
                         best_ap = ap
@@ -222,9 +260,9 @@ def run_ethgn_experiment(
             model.eval()
             if static_head is not None:
                 static_head.eval()
-            with torch.no_grad():
-                lv_all = _forward_logits(va_graphs, x_va_t, dt_va_t, act_va_t).cpu().numpy()
-                lt_all = _forward_logits(te_graphs, x_te_t, dt_te_t, act_te_t).cpu().numpy()
+            with torch.no_grad(), torch.amp.autocast(device_type=device.type, dtype=torch.float16, enabled=amp_enabled):
+                lv_all = _forward_logits(va_graphs_cpu, x_va_t, dt_va_t, act_va_t).float().cpu().numpy()
+                lt_all = _forward_logits(te_graphs_cpu, x_te_t, dt_te_t, act_te_t).float().cpu().numpy()
 
             # Calibrate per-horizon using validation fold logits
             temp_h3 = fit_temperature(lv_all[va_idx, h3_va_t], y_all[va_idx])
@@ -243,13 +281,15 @@ def run_ethgn_experiment(
                 oof_h[h][s_i, te_idx] = pt
                 val_f1_thrs[h].append(select_best_f1_threshold(y_all[va_idx], pv))
 
+            vram_gb = (torch.cuda.max_memory_allocated(device) / 1e9) if device.type == "cuda" else 0.0
             print(
                 f"[{run_name}] fold={f_id} seed={seed} ({s_i+1}/{len(seeds)}) "
-                f"best_val_AP@3m={best_ap:.4f} | elapsed={time.time()-t_start:.1f}s",
+                f"best_val_AP@3m={best_ap:.4f} | run={time.time()-t_run:.1f}s | "
+                f"elapsed={time.time()-t_start:.1f}s | peak_vram={vram_gb:.2f}GB",
                 flush=True,
             )
 
-        del b_tr, b_va, b_te, tr_graphs, va_graphs, te_graphs
+        del b_tr, b_va, b_te, tr_graphs_cpu, va_graphs_cpu, te_graphs_cpu
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
 
@@ -315,7 +355,11 @@ def main() -> None:
     parser.add_argument("--config", default="configs/base.yaml")
     parser.add_argument("--suite", choices=["p1", "ablations", "all"], default="p1")
     parser.add_argument("--epochs", type=int, default=45)
+    parser.add_argument("--window-months", type=int, default=1)
+    parser.add_argument("--hidden-dim", type=int, default=64)
     parser.add_argument("--save-checkpoints", action="store_true")
+    parser.add_argument("--no-amp", action="store_true")
+    parser.add_argument("--no-grad-ckpt", action="store_true")
     args = parser.parse_args()
 
     cfg = yaml.safe_load(Path(args.config).read_text())
@@ -327,11 +371,20 @@ def main() -> None:
     splits = load_splits(Path(cfg["splits"]["splits_path"]))
     horizons = cfg["temporal"]["horizons_months"]
 
+    common = dict(
+        spatial_window_months=args.window_months,
+        hidden_dim=args.hidden_dim,
+        gru_dim=args.hidden_dim,
+        use_amp=not args.no_amp,
+        use_grad_checkpoint=not args.no_grad_ckpt,
+        out_dir=adir,
+    )
+
     if args.suite in ("p1", "all"):
         run_ethgn_experiment(
             "P1_ETHGN_regime_A", claims, bene, labels, splits, horizons,
             seeds=cfg["seeds_headline"], regime="A", epochs=args.epochs,
-            out_dir=adir, save_checkpoints=args.save_checkpoints,
+            save_checkpoints=args.save_checkpoints, **common,
         )
 
     if args.suite in ("ablations", "all"):
@@ -345,7 +398,7 @@ def main() -> None:
             ("A11_Regime_B_intake", dict(regime="B")),
         ]
         for name, kw in ablations:
-            run_ethgn_experiment(name, claims, bene, labels, splits, horizons, seeds=ab_seeds, epochs=args.epochs, out_dir=adir, **kw)
+            run_ethgn_experiment(name, claims, bene, labels, splits, horizons, seeds=ab_seeds, epochs=args.epochs, **common, **kw)
 
 
 if __name__ == "__main__":

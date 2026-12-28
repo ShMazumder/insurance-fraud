@@ -198,7 +198,9 @@ def inject_motifs_into_claims(
     for p in unflagged[cursor:]:
         label_rows[p] = {"Provider": p, "y_motif": 0, "variant": "clean", "ring_id": "", "onset_dt": ""}
 
-    claims_inj = pd.concat([claims, pd.DataFrame(new_rows)], axis=0, ignore_index=True)
+    new_df = pd.DataFrame(new_rows)
+    non_empty_cols = [col for col in claims.columns if col in new_df.columns and not new_df[col].isna().all()]
+    claims_inj = pd.concat([claims, new_df[non_empty_cols].reindex(columns=claims.columns)], axis=0, ignore_index=True) if len(new_df) else claims.copy()
     y_df = pd.DataFrame(list(label_rows.values())).sort_values("Provider").reset_index(drop=True)
     return InjectedMotifDataset(
         claims_injected=claims_inj,
