@@ -19,9 +19,10 @@ import yaml
 from sklearn.preprocessing import RobustScaler
 from torch_geometric.nn import GATConv, HANConv, HeteroConv, SAGEConv, SimpleConv
 
+from src.data.graph_builder import build_snapshot_heterodata, fit_code_vocab
 from src.data.preprocess import apply_visibility_regime
 from src.data.splits import load_splits
-from src.data.temporal_snapshots import assign_snapshot_month, build_monthly_bundle, build_projected_pp_edges
+from src.data.temporal_snapshots import _canonical_metadata, assign_snapshot_month, build_projected_pp_edges
 from src.eval.metrics import (
     compute_auec,
     compute_classification_metrics,
@@ -97,8 +98,8 @@ class StaticHeteroGNN(nn.Module):
             {nt: nn.Sequential(nn.Linear(node_in_dims[nt], hidden_dim), nn.LayerNorm(hidden_dim), nn.GELU()) for nt in self.node_types}
         )
         if arch == "rgcn":
-            self.conv1 = HeteroConv({et: SAGEConv((-1, -1), hidden_dim) for et in self.edge_types}, aggr="mean")
-            self.conv2 = HeteroConv({et: SAGEConv((-1, -1), hidden_dim) for et in self.edge_types}, aggr="mean")
+            self.conv1 = HeteroConv({et: SAGEConv((hidden_dim, hidden_dim), hidden_dim) for et in self.edge_types}, aggr="mean")
+            self.conv2 = HeteroConv({et: SAGEConv((hidden_dim, hidden_dim), hidden_dim) for et in self.edge_types}, aggr="mean")
         elif arch == "han":
             self.conv1 = HANConv(hidden_dim, hidden_dim, metadata, heads=4, dropout=dropout)
             self.conv2 = HANConv(hidden_dim, hidden_dim, metadata, heads=4, dropout=dropout)
@@ -220,9 +221,9 @@ def _run_static_homog(
                         ap = float(average_precision_score(yv, lv))
                         if ap > best_ap:
                             best_ap = ap
-                            best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+                            best_state = _snapshot_state(model)
 
-                model.load_state_dict({k: v.to(device) for k, v in best_state.items()})
+                _restore_state(model, best_state, device)
                 model.eval()
                 with torch.no_grad():
                     lv_cal = model(x_t, ei_va)[va_idx].cpu().numpy()
@@ -237,94 +238,147 @@ def _run_static_homog(
     return out_oof
 
 
-def _run_static_hetero(
+def _snapshot_state(model: nn.Module) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for k, v in model.state_dict().items():
+        if isinstance(v, torch.nn.parameter.UninitializedParameter):
+            out[k] = None
+        else:
+            out[k] = v.detach().cpu().clone()
+    return out
+
+
+def _restore_state(model: nn.Module, state: dict[str, Any], device: torch.device) -> None:
+    filtered = {k: v.to(device) for k, v in state.items() if v is not None}
+    model.load_state_dict(filtered, strict=False)
+
+
+def _horizon_step_indices(months_since_t0: np.ndarray, indices: np.ndarray, h_months: int, T: int) -> np.ndarray:
+    """Map each provider to its latest observed snapshot <= ΔT = `h_months` after t0."""
+    target_dt = h_months - 1
+    out = np.empty(len(indices), dtype=np.int64)
+    for k, pi in enumerate(indices):
+        row = months_since_t0[pi]
+        valid = np.where((row >= 0) & (row <= target_dt))[0]
+        if len(valid) > 0:
+            out[k] = valid[-1]
+        else:
+            seen = np.where(row >= 0)[0]
+            out[k] = seen[0] if len(seen) > 0 else T - 1
+    return out
+
+
+def _run_static_hetero_pair(
     claims_raw: pd.DataFrame,
     bene: pd.DataFrame,
     labels: pd.DataFrame,
     splits: dict[str, Any],
-    arch: str,
     horizons: list[int],
     seeds: list[int],
     regime: str,
     device: torch.device,
     epochs: int = 40,
-) -> dict[int, np.ndarray]:
+    oof_dir: Path | None = None,
+) -> tuple[dict[int, np.ndarray], dict[int, np.ndarray]]:
+    """Build ONE provider-relative collapsed HIN per (fold, h) and share across R-GCN & HAN.
+
+    Fixes two critical issues:
+    1. Aligns B4 strictly with B1-B3 & P1 using provider-relative `slice_claims_by_horizon(h)`
+       (instead of global calendar snapshot `g_idx = h-1`).
+    2. Eliminates ~24x redundant graph building across 12 unused snapshots and both architectures.
+    """
+    from sklearn.metrics import average_precision_score
+
     providers = labels["Provider"].astype(str).tolist()
     p_map = {p: i for i, p in enumerate(providers)}
     y_all = labels["y"].to_numpy(dtype=np.float32)
-    out_oof: dict[int, np.ndarray] = {}
+    claims_r = apply_visibility_regime(claims_raw, regime)
+    metadata = _canonical_metadata(include_phy=True, include_bene=True, include_codes=True, include_shortcuts=True)
+
+    out_rgcn: dict[int, np.ndarray] = {}
+    out_han: dict[int, np.ndarray] = {}
 
     for h in horizons:
-        oof = np.zeros((len(seeds), len(providers)), dtype=np.float64)
-        claims_r = apply_visibility_regime(claims_raw, regime)
         c_slice = slice_claims_by_horizon(claims_r, horizon_months=h)
+        oof_by_arch = {
+            "rgcn": np.zeros((len(seeds), len(providers)), dtype=np.float64),
+            "han": np.zeros((len(seeds), len(providers)), dtype=np.float64),
+        }
 
         for fold_obj in splits["folds"]:
             tr_p, va_p, te_p = fold_obj["train"], fold_obj["val"], fold_obj["test"]
+            tr_set, va_set = set(tr_p), set(tr_p) | set(va_p)
             tr_idx = torch.tensor([p_map[p] for p in tr_p], dtype=torch.long, device=device)
             va_idx = torch.tensor([p_map[p] for p in va_p], dtype=torch.long, device=device)
             te_idx = torch.tensor([p_map[p] for p in te_p], dtype=torch.long, device=device)
 
-            # Build single collapsed HIN snapshot for train / val / test
-            b_tr, vocab, scaler = build_monthly_bundle(
-                claims_raw, bene, providers, tr_p, tr_p, regime=regime, spatial_window_months=99
-            )
-            b_va, _, _ = build_monthly_bundle(
-                claims_raw, bene, providers, tr_p, tr_p + va_p, regime=regime, spatial_window_months=99,
-                vocab=vocab, scaler=scaler
-            )
-            b_te, _, _ = build_monthly_bundle(
-                claims_raw, bene, providers, tr_p, providers, regime=regime, spatial_window_months=99,
-                vocab=vocab, scaler=scaler
-            )
-            # Pick snapshot matching horizon h
-            g_idx = min(max(h - 1, 0), len(b_tr.graphs) - 1)
-            g_tr = b_tr.graphs[g_idx].to(device)
-            g_va = b_va.graphs[g_idx].to(device)
-            g_te = b_te.graphs[g_idx].to(device)
+            c_tr = c_slice[c_slice["Provider"].isin(tr_set)]
+            c_va = c_slice[c_slice["Provider"].isin(va_set)]
+            vocab = fit_code_vocab(c_tr, min_freq=5, max_hub_percentile=99.0)
+
+            X_tr_raw = build_causal_provider_features(c_tr, bene, providers, include_bene_attributes=True)
+            X_va_raw = build_causal_provider_features(c_va, bene, providers, include_bene_attributes=True)
+            X_te_raw = build_causal_provider_features(c_slice, bene, providers, include_bene_attributes=True)
+
+            scaler = RobustScaler().fit(X_tr_raw.loc[tr_p].to_numpy(dtype=np.float32))
+            def _scale(df_x: pd.DataFrame) -> pd.DataFrame:
+                arr = np.clip(scaler.transform(df_x.to_numpy(dtype=np.float32)), -10.0, 10.0).astype(np.float32)
+                return pd.DataFrame(arr, index=df_x.index, columns=df_x.columns)
+
+            g_tr = build_snapshot_heterodata(c_tr, _scale(X_tr_raw), providers, vocab, bene_df=bene).to(device)
+            g_va = build_snapshot_heterodata(c_va, _scale(X_va_raw), providers, vocab, bene_df=bene).to(device)
+            g_te = build_snapshot_heterodata(c_slice, _scale(X_te_raw), providers, vocab, bene_df=bene).to(device)
+            node_in_dims = {"P": X_tr_raw.shape[1], "C": 9, "B": 7, "Phy": 4, "D": 2, "Pr": 2}
             y_t = torch.tensor(y_all, dtype=torch.float32, device=device)
 
-            for s_i, seed in enumerate(seeds):
-                _set_seed(seed)
-                model = StaticHeteroGNN(b_tr.metadata, b_tr.node_in_dims, hidden_dim=64, arch=arch).to(device)
-                opt = torch.optim.AdamW(model.parameters(), lr=2e-3, weight_decay=1e-4)
-                crit = FocalLossWithLogits(alpha_pos=0.75, gamma=2.0)
+            for arch in ("rgcn", "han"):
+                for s_i, seed in enumerate(seeds):
+                    _set_seed(seed)
+                    model = StaticHeteroGNN(metadata, node_in_dims, hidden_dim=64, arch=arch).to(device)
+                    opt = torch.optim.AdamW(model.parameters(), lr=2e-3, weight_decay=1e-4)
+                    crit = FocalLossWithLogits(alpha_pos=0.75, gamma=2.0)
 
-                best_ap, best_state = -1.0, None
-                for ep in range(epochs):
-                    model.train()
-                    opt.zero_grad()
-                    logits = model(g_tr.x_dict, g_tr.edge_index_dict)
-                    loss = crit(logits[tr_idx], y_t[tr_idx])
-                    loss.backward()
-                    opt.step()
+                    best_ap, best_state = -1.0, None
+                    for ep in range(epochs):
+                        model.train()
+                        opt.zero_grad()
+                        logits = model(g_tr.x_dict, g_tr.edge_index_dict)
+                        loss = crit(logits[tr_idx], y_t[tr_idx])
+                        loss.backward()
+                        opt.step()
 
-                    if (ep + 1) % 5 == 0 or ep == epochs - 1:
-                        model.eval()
-                        with torch.no_grad():
-                            lv = model(g_va.x_dict, g_va.edge_index_dict)[va_idx].cpu().numpy()
-                        from sklearn.metrics import average_precision_score
-                        ap = float(average_precision_score(y_all[va_idx.cpu().numpy()], lv))
-                        if ap > best_ap:
-                            best_ap = ap
-                            best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+                        if (ep + 1) % 5 == 0 or ep == epochs - 1:
+                            model.eval()
+                            with torch.no_grad():
+                                lv = model(g_va.x_dict, g_va.edge_index_dict)[va_idx].cpu().numpy()
+                            ap = float(average_precision_score(y_all[va_idx.cpu().numpy()], lv))
+                            if ap > best_ap:
+                                best_ap = ap
+                                best_state = _snapshot_state(model)
 
-                model.load_state_dict({k: v.to(device) for k, v in best_state.items()})
-                model.eval()
-                with torch.no_grad():
-                    lv_cal = model(g_va.x_dict, g_va.edge_index_dict)[va_idx].cpu().numpy()
-                    lt = model(g_te.x_dict, g_te.edge_index_dict)[te_idx].cpu().numpy()
-                temp = fit_temperature(lv_cal, y_all[va_idx.cpu().numpy()])
-                oof[s_i, te_idx.cpu().numpy()] = 1.0 / (1.0 + np.exp(-lt / temp))
+                    _restore_state(model, best_state, device)
+                    model.eval()
+                    with torch.no_grad():
+                        lv_cal = model(g_va.x_dict, g_va.edge_index_dict)[va_idx].cpu().numpy()
+                        lt = model(g_te.x_dict, g_te.edge_index_dict)[te_idx].cpu().numpy()
+                    temp = fit_temperature(lv_cal, y_all[va_idx.cpu().numpy()])
+                    oof_by_arch[arch][s_i, te_idx.cpu().numpy()] = 1.0 / (1.0 + np.exp(-lt / temp))
 
-            del b_tr, b_va, b_te, g_tr, g_va, g_te
+            del g_tr, g_va, g_te
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
 
-        out_oof[h] = oof.mean(axis=0)
-        from sklearn.metrics import average_precision_score
-        print(f"  [B4_{arch} h={h}mo] AP={average_precision_score(y_all, out_oof[h]):.4f}", flush=True)
-    return out_oof
+        out_rgcn[h] = oof_by_arch["rgcn"].mean(axis=0)
+        out_han[h] = oof_by_arch["han"].mean(axis=0)
+        print(f"  [B4_rgcn h={h}mo] AP={average_precision_score(y_all, out_rgcn[h]):.4f}", flush=True)
+        print(f"  [B4_han  h={h}mo] AP={average_precision_score(y_all, out_han[h]):.4f}", flush=True)
+        if oof_dir is not None:
+            np.savez_compressed(
+                oof_dir / f"partial_B4_regime_{regime}_h{h}m.npz",
+                providers=np.array(providers), y=y_all.astype(int),
+                B4_RGCN=out_rgcn[h], B4_HAN=out_han[h],
+            )
+    return out_rgcn, out_han
 
 
 def _run_temporal_homog(
@@ -404,7 +458,13 @@ def _run_temporal_homog(
                 opt.zero_grad()
                 h_seq = torch.stack([model.encode_snapshot(x_t[:, t, :], ei_tr_list[t]) for t in range(T)], dim=1)
                 logits_seq = model.forward_sequence(h_seq, x_t, dt_t, act_t)
-                loss = crit(logits_seq[tr_idx_t, :].reshape(-1), y_t[tr_idx_t].unsqueeze(1).expand(-1, T).reshape(-1))
+                mask_tr = torch.tensor(months_since[tr_idx] >= 0, dtype=torch.float32, device=device)
+                tgt = y_t[tr_idx_t].unsqueeze(1).expand(-1, T)
+                bce = F.binary_cross_entropy_with_logits(logits_seq[tr_idx_t], tgt, reduction="none")
+                p = torch.sigmoid(logits_seq[tr_idx_t])
+                pt = torch.where(tgt == 1, p, 1.0 - p)
+                alpha = torch.where(tgt == 1, 0.75, 0.25)
+                loss = (alpha * ((1.0 - pt) ** 2.0) * bce * mask_tr).sum() / mask_tr.sum().clamp(min=1.0)
                 loss.backward()
                 opt.step()
 
@@ -413,8 +473,8 @@ def _run_temporal_homog(
                     with torch.no_grad():
                         hv = torch.stack([model.encode_snapshot(x_t[:, t, :], ei_va_list[t]) for t in range(T)], dim=1)
                         lv = model.forward_sequence(hv, x_t, dt_t, act_t).cpu().numpy()
-                    # Monitor ΔT=3mo validation AP
-                    h_idx_va = np.array([min(T - 1, max(0, np.searchsorted(months_since[pi], 2))) for pi in va_idx])
+                    # Monitor provider-relative ΔT=3mo validation AP
+                    h_idx_va = _horizon_step_indices(months_since, va_idx, 3, T)
                     from sklearn.metrics import average_precision_score
                     ap = float(average_precision_score(y_all[va_idx], lv[va_idx, h_idx_va]))
                     if ap > best_ap:
@@ -430,12 +490,16 @@ def _run_temporal_homog(
                 lt_full = model.forward_sequence(ht, x_t, dt_t, act_t).cpu().numpy()
 
             for h in horizons:
-                h_va_t = np.array([min(T - 1, max(0, np.where(months_since[pi] == h - 1)[0][0] if (months_since[pi] == h - 1).any() else T - 1)) for pi in va_idx])
-                h_te_t = np.array([min(T - 1, max(0, np.where(months_since[pi] == h - 1)[0][0] if (months_since[pi] == h - 1).any() else T - 1)) for pi in te_idx])
+                h_va_t = _horizon_step_indices(months_since, va_idx, h, T)
+                h_te_t = _horizon_step_indices(months_since, te_idx, h, T)
                 temp = fit_temperature(lv_full[va_idx, h_va_t], y_all[va_idx])
                 out_oof[h][s_i, te_idx] = 1.0 / (1.0 + np.exp(-lt_full[te_idx, h_te_t] / temp))
 
-    return {h: arr.mean(axis=0) for h, arr in out_oof.items()}
+    from sklearn.metrics import average_precision_score
+    res = {h: arr.mean(axis=0) for h, arr in out_oof.items()}
+    for h in horizons:
+        print(f"  [B5_TempHomog h={h}mo] AP={average_precision_score(y_all, res[h]):.4f}", flush=True)
+    return res
 
 
 def main(config_path: str = "configs/base.yaml", horizons: list[int] | None = None, seeds: list[int] | None = None) -> None:
@@ -463,8 +527,9 @@ def main(config_path: str = "configs/base.yaml", horizons: list[int] | None = No
     all_gnn: dict[str, dict[int, np.ndarray]] = {}
     all_gnn["B3_GraphSAGE"] = _run_static_homog(claims_r, bene, labels, splits, "sage", horizons, seeds, device)
     all_gnn["B3_GAT"] = _run_static_homog(claims_r, bene, labels, splits, "gat", horizons, seeds, device)
-    all_gnn["B4_RGCN"] = _run_static_hetero(claims, bene, labels, splits, "rgcn", horizons, seeds, regime, device)
-    all_gnn["B4_HAN"] = _run_static_hetero(claims, bene, labels, splits, "han", horizons, seeds, regime, device)
+    all_gnn["B4_RGCN"], all_gnn["B4_HAN"] = _run_static_hetero_pair(
+        claims, bene, labels, splits, horizons, seeds, regime, device, oof_dir=oof_dir
+    )
     all_gnn["B5_TempHomog"] = _run_temporal_homog(claims, bene, labels, splits, horizons, seeds, regime, device)
 
     summary: dict[str, Any] = {"regime": regime, "device": str(device), "runtime_sec": round(time.time() - t0, 2), "horizons": {}, "auec": {}}
