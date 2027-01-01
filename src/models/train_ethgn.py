@@ -101,6 +101,7 @@ def run_ethgn_experiment(
     device_str: str | None = None,
     use_amp: bool = True,
     use_grad_checkpoint: bool = True,
+    pin_on_gpu: bool = True,
 ) -> dict[str, Any]:
     out_json = out_dir / f"{run_name}.json"
     if out_json.exists():
@@ -172,9 +173,14 @@ def run_ethgn_experiment(
             traj_sum = np.zeros((N_p, T), dtype=np.float64)
         t0_global[te_idx] = b_te.t0_month_idx[te_idx]
 
-        tr_graphs_cpu = b_tr.graphs
-        va_graphs_cpu = b_va.graphs
-        te_graphs_cpu = b_te.graphs
+        if pin_on_gpu and device.type == "cuda":
+            tr_graphs = [g.to(device) for g in b_tr.graphs]
+            va_graphs = [g.to(device) for g in b_va.graphs]
+            te_graphs = [g.to(device) for g in b_te.graphs]
+        else:
+            tr_graphs = b_tr.graphs
+            va_graphs = b_va.graphs
+            te_graphs = b_te.graphs
         x_tr_t, dt_tr_t, act_tr_t = b_tr.x_p_seq.to(device), b_tr.dt_seq.to(device), b_tr.active_seq.to(device)
         x_va_t, dt_va_t, act_va_t = b_va.x_p_seq.to(device), b_va.dt_seq.to(device), b_va.active_seq.to(device)
         x_te_t, dt_te_t, act_te_t = b_te.x_p_seq.to(device), b_te.dt_seq.to(device), b_te.active_seq.to(device)
@@ -204,8 +210,8 @@ def run_ethgn_experiment(
             opt = torch.optim.AdamW(params, lr=lr, weight_decay=1e-4)
             scaler_amp = torch.amp.GradScaler("cuda", enabled=amp_enabled)
 
-            def _encode_one_cpu_graph(g_cpu):
-                g_gpu = g_cpu.to(device, non_blocking=False)
+            def _encode_one_graph(g_obj):
+                g_gpu = g_obj if (pin_on_gpu and device.type == "cuda") else g_obj.to(device, non_blocking=False)
                 x_d = g_gpu.x_dict
                 ei_d = g_gpu.edge_index_dict
                 ea_d = {et: g_gpu[et].edge_attr for et in g_gpu.edge_types if "edge_attr" in g_gpu[et]}
@@ -226,8 +232,8 @@ def run_ethgn_experiment(
                     return grad_checkpoint(_fn, *tensors, use_reentrant=False)
                 return model.encode_snapshot(x_d, ei_d, ea_d)
 
-            def _forward_logits(graphs_cpu, x_s, dt_s, act_s):
-                h_seq = torch.stack([_encode_one_cpu_graph(g_cpu) for g_cpu in graphs_cpu], dim=1)
+            def _forward_logits(graphs_seq, x_s, dt_s, act_s):
+                h_seq = torch.stack([_encode_one_graph(g_obj) for g_obj in graphs_seq], dim=1)
                 if use_gru:
                     return model.forward_sequence(h_seq, x_s, dt_s, act_s)
                 return static_head(torch.cat([h_seq, x_s], dim=-1)).squeeze(-1)
@@ -241,7 +247,7 @@ def run_ethgn_experiment(
                     static_head.train()
                 opt.zero_grad(set_to_none=True)
                 with torch.amp.autocast(device_type=device.type, dtype=torch.float16, enabled=amp_enabled):
-                    logits_seq = _forward_logits(tr_graphs_cpu, x_tr_t, dt_tr_t, act_tr_t)
+                    logits_seq = _forward_logits(tr_graphs, x_tr_t, dt_tr_t, act_tr_t)
                     if loss_type == "focal":
                         bce = F.binary_cross_entropy_with_logits(logits_seq[tr_idx_t], tgt, reduction="none")
                         p = torch.sigmoid(logits_seq[tr_idx_t])
@@ -266,7 +272,7 @@ def run_ethgn_experiment(
                     if static_head is not None:
                         static_head.eval()
                     with torch.no_grad(), torch.amp.autocast(device_type=device.type, dtype=torch.float16, enabled=amp_enabled):
-                        lv = _forward_logits(va_graphs_cpu, x_va_t, dt_va_t, act_va_t).float().cpu().numpy()
+                        lv = _forward_logits(va_graphs, x_va_t, dt_va_t, act_va_t).float().cpu().numpy()
                     scores_va = lv[va_idx, h3_va_t]
                     if np.isfinite(scores_va).all():
                         ap = float(average_precision_score(y_all[va_idx], scores_va))
@@ -295,8 +301,8 @@ def run_ethgn_experiment(
             if static_head is not None:
                 static_head.eval()
             with torch.no_grad(), torch.amp.autocast(device_type=device.type, dtype=torch.float16, enabled=amp_enabled):
-                lv_all = _forward_logits(va_graphs_cpu, x_va_t, dt_va_t, act_va_t).float().cpu().numpy()
-                lt_all = _forward_logits(te_graphs_cpu, x_te_t, dt_te_t, act_te_t).float().cpu().numpy()
+                lv_all = _forward_logits(va_graphs, x_va_t, dt_va_t, act_va_t).float().cpu().numpy()
+                lt_all = _forward_logits(te_graphs, x_te_t, dt_te_t, act_te_t).float().cpu().numpy()
 
             # Per-snapshot Platt calibration for trajectory early-alert metrics
             probs_te_traj = np.zeros((len(te_idx), T), dtype=np.float64)
@@ -331,7 +337,7 @@ def run_ethgn_experiment(
                 flush=True,
             )
 
-        del b_tr, b_va, b_te, tr_graphs_cpu, va_graphs_cpu, te_graphs_cpu
+        del b_tr, b_va, b_te, tr_graphs, va_graphs, te_graphs
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
 
@@ -435,6 +441,8 @@ def main() -> None:
     parser.add_argument("--save-checkpoints", action="store_true")
     parser.add_argument("--no-amp", action="store_true")
     parser.add_argument("--no-grad-ckpt", action="store_true")
+    parser.add_argument("--no-pin-gpu", action="store_true")
+    parser.add_argument("--only", nargs="+", default=None, help="Run only specific named ablation(s)")
     args = parser.parse_args()
 
     cfg = yaml.safe_load(Path(args.config).read_text())
@@ -462,17 +470,18 @@ def main() -> None:
         config_snapshot=cfg,
         use_amp=not args.no_amp,
         use_grad_checkpoint=not args.no_grad_ckpt,
+        pin_on_gpu=not args.no_pin_gpu,
         out_dir=adir,
     )
 
-    if args.suite in ("p1", "all"):
+    if args.only is None and args.suite in ("p1", "all"):
         run_ethgn_experiment(
             "P1_ETHGN_regime_A", claims, bene, labels, splits, horizons,
             seeds=cfg["seeds_headline"], regime="A", epochs=args.epochs,
             save_checkpoints=args.save_checkpoints, **common,
         )
 
-    if args.suite in ("ablations", "all"):
+    if args.only is not None or args.suite in ("ablations", "all"):
         ab_seeds = cfg["seeds_ablation"]
         ablations = [
             ("A1_no_GRU", dict(regime="A", use_gru=False)),
@@ -483,6 +492,8 @@ def main() -> None:
             ("A11_Regime_B_intake", dict(regime="B")),
         ]
         for name, kw in ablations:
+            if args.only is not None and name not in args.only:
+                continue
             run_ethgn_experiment(name, claims, bene, labels, splits, horizons, seeds=ab_seeds, epochs=args.epochs, **common, **kw)
 
 
