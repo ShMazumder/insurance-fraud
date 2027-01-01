@@ -129,7 +129,8 @@ def run_tabular_benchmark(
     bootstrap_resamples: int = 10000,
     churn_gap_days: int = 14,
     burst_z_kappa: float = 2.0,
-    n_null: int = 6,
+    n_null: int = 4,
+    bucket_freq: str = "M",
     k_pcts: tuple[float, ...] = (0.01, 0.05, 0.10),
     k_abs: tuple[int, ...] = (25, 50),
     ece_bins: int = 10,
@@ -158,6 +159,7 @@ def run_tabular_benchmark(
         "horizons": {},
     }
     all_raw_p: dict[str, float] = {}
+    motif_cache: dict[tuple[str, pd.Timestamp], pd.DataFrame] = {}
 
     for h in horizons_months:
         oof_dir.mkdir(parents=True, exist_ok=True)
@@ -201,18 +203,22 @@ def run_tabular_benchmark(
                 y_tr, y_va = y_all[tr_idx], y_all[va_idx]
                 pos_w = float((y_tr == 0).sum()) / max(float((y_tr == 1).sum()), 1.0)
 
-                # STRICTLY INDUCTIVE & CROSS-PROVIDER-CAUSAL MOTIFS (inside fold loop!)
+                f_id = fold_obj["fold"]
+                # STRICTLY INDUCTIVE & CROSS-PROVIDER-CAUSAL MOTIFS (cached across horizons per (fold, split, bucket)!)
                 m_tr = build_inductive_causal_motif_features(
                     claims_r, tr_p, allowed_context_providers=set(tr_p), provider_cutoffs=cutoffs,
                     churn_gap_days=churn_gap_days, burst_z_kappa=burst_z_kappa, n_null=n_null,
+                    bucket_freq=bucket_freq, cache=motif_cache, cache_tag=f"f{f_id}_tr",
                 )
                 m_va = build_inductive_causal_motif_features(
                     claims_r, va_p, allowed_context_providers=set(tr_p) | set(va_p), provider_cutoffs=cutoffs,
                     churn_gap_days=churn_gap_days, burst_z_kappa=burst_z_kappa, n_null=n_null,
+                    bucket_freq=bucket_freq, cache=motif_cache, cache_tag=f"f{f_id}_va",
                 )
                 m_te = build_inductive_causal_motif_features(
                     claims_r, te_p, allowed_context_providers=set(providers), provider_cutoffs=cutoffs,
                     churn_gap_days=churn_gap_days, burst_z_kappa=burst_z_kappa, n_null=n_null,
+                    bucket_freq=bucket_freq, cache=motif_cache, cache_tag="all_te",
                 )
                 motif_cols = sorted(set(m_tr.columns) | set(m_va.columns) | set(m_te.columns))
                 motif_dim = len(motif_cols)
@@ -350,6 +356,8 @@ def main() -> None:
     parser.add_argument("--regime", default=None)
     parser.add_argument("--tune", action="store_true")
     parser.add_argument("--no-cache", action="store_true")
+    parser.add_argument("--n-null", type=int, default=4)
+    parser.add_argument("--bucket-freq", choices=["M", "14D"], default="M")
     args = parser.parse_args()
 
     cfg = yaml.safe_load(Path(args.config).read_text())
@@ -375,6 +383,8 @@ def main() -> None:
         bootstrap_resamples=int(cfg["eval"]["bootstrap_resamples"]),
         churn_gap_days=int(cfg["temporal"]["churn_gap_days"]),
         burst_z_kappa=float(cfg["temporal"]["burst_z_kappa"]),
+        n_null=int(args.n_null),
+        bucket_freq=args.bucket_freq,
         k_pcts=tuple(cfg["eval"]["k_pcts"]),
         k_abs=tuple(cfg["eval"]["k_abs"]),
         ece_bins=int(cfg["eval"]["ece_bins"]),

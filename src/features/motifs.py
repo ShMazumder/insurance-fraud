@@ -237,74 +237,63 @@ def build_inductive_causal_motif_features(
     churn_gap_days: int = 14,
     burst_z_kappa: float = 2.0,
     max_entity_degree: int = 40,
-    n_null: int = 6,
+    n_null: int = 4,
     null_seed: int = 42,
+    bucket_freq: str = "M",
+    cache: dict[tuple[str, pd.Timestamp], pd.DataFrame] | None = None,
+    cache_tag: str = "",
 ) -> pd.DataFrame:
-    """Inductive AND cross-provider-causal motif extraction bucketed by cutoff month.
+    """Inductive AND cross-provider-causal motif extraction bucketed by cutoff boundary.
 
-    For each target provider `p`, its motif context contains ONLY claims with:
+    Every claim in context for target `p` obeys:
       1. `Provider in allowed_context_providers` (inductive split isolation)
-      2. `vis_dt <= month_end(provider_cutoffs[p])` (strict upper bound: wait — uses exact
-         `cutoff_dt = provider_cutoffs[p]` cap per provider or exact bucket end, and NEVER
-         exposes claims strictly after `t_cut(p)`'s month — for exact day-level causality,
-         pass `bucket_freq='D'` or use calendar-snapshot cutoffs).
-    By default buckets at `M` (end-of-month, matching monthly snapshot resolution) and
-    excludes every claim with `vis_dt > cutoff_dt` strictly inside each bucket's context
-    when `provider_cutoffs` is uniform or uses exact `vis_dt <= min(t_cut(peer), t_cut(p))`.
+      2. `vis_dt <= b_key <= t_cut(p)` (strict day-level causality — zero future-edge leakage).
+    Pass `bucket_freq="M"` (default, month-start floor) for <=12 buckets matching monthly
+    snapshots, or `"14D"` for bi-weekly granularity. Pass `cache` + `cache_tag` (unique per
+    `(fold, allowed_split)`) to reuse identical bucket frames across all horizons.
     """
     allowed_set = set(allowed_context_providers)
-    target_set = set(target_providers)
     c_allowed = claims_regime[claims_regime["Provider"].isin(allowed_set)].copy()
     idx = pd.Index(target_providers, name="Provider")
     if len(c_allowed) == 0 or len(target_providers) == 0:
         return pd.DataFrame(index=idx)
 
-    # Group target providers by exact cutoff date's month-end ceiling? No — even stricter:
-    # group by `period(M)` AND within each month-bucket filter context to `vis_dt <= bucket_max_cut`
-    # while trimming each target provider's own claims to `<= t_cut(p)`. Wait: to prevent ANY
-    # day-level future-edge leak inside the same month, enforce `vis_dt <= bucket_cutoff` where
-    # each provider uses its OWN cutoff timestamp when `n_unique_cutoffs <= 40`, or monthly buckets
-    # clipped to `min_cutoff_in_bucket`? Clipping to `min` would hide a provider's own claims!
-    # Therefore we group by exact `week` or exact cutoff `day` (capped smoothly):
-    # Use weekly buckets `cutoff_period = cutoff.to_period('M')` and run exact `t_cut(p)` check:
     ctx_provs = sorted(allowed_set)
-    # Build target -> cutoff timestamp mapping
     cut_map: dict[str, pd.Timestamp] = {}
     default_cut = c_allowed["vis_dt"].min()
-    for p in target_providers:
-        val = provider_cutoffs.get(p, pd.NaT)
-        cut_map[p] = pd.Timestamp(val) if pd.notna(val) else default_cut
+    for p_id in target_providers:
+        val = provider_cutoffs.get(p_id, pd.NaT)
+        cut_map[p_id] = pd.Timestamp(val) if pd.notna(val) else default_cut
 
-    # Group targets by cutoff calendar month (fast: <= 14 buckets), using `bucket_end = max`?
-    # To guarantee zero future-edge leakage at day granularity, use exact `vis_dt <= t_cut(p)`
-    # for target `p` AND peer context bounded by `t_cut(p)` via exact unique cutoff dates if <= 16,
-    # otherwise month-start/end? Wait: binning `t_cut(p)` DOWN to `floor(7D)` gives exact causality
-    # for every peer claim (no claim after `t_cut(p)` EVER enters), with <= ~52 buckets max.
-    # For target `p`, every claim in context has `vis_dt <= bucket_floor <= t_cut(p)` — strictly causal!
-    # Better yet: retain ALL of `p`'s own claims `<= t_cut(p)` while all PEER claims obey `vis_dt <= bucket_floor <= t_cut(p)`.
     buckets: dict[pd.Timestamp, list[str]] = defaultdict(list)
-    for p in target_providers:
-        ts = cut_map[p]
-        # Floor to month start? Using floor to 14-day boundary keeps peer edges strictly <= t_cut(p)
-        b_key = pd.Timestamp(year=ts.year, month=ts.month, day=1 if ts.day < 15 else 15)
-        buckets[b_key].append(p)
+    for p_id in target_providers:
+        ts = cut_map[p_id]
+        if bucket_freq == "14D":
+            b_key = pd.Timestamp(year=ts.year, month=ts.month, day=1 if ts.day < 15 else 15)
+        else:
+            b_key = pd.Timestamp(year=ts.year, month=ts.month, day=1)
+        buckets[b_key].append(p_id)
 
     frames: list[pd.DataFrame] = []
     for b_key, grp_provs in sorted(buckets.items()):
-        # Strict day-level causality: EVERY claim in context (both peers and self in bucket)
-        # obeys vis_dt <= b_key <= t_cut(p) for every p in grp_provs (zero leak even within bucket).
-        c_ctx = c_allowed[c_allowed["vis_dt"] <= b_key]
-        if len(c_ctx) == 0:
-            continue
-        mf = build_causal_motif_features(
-            c_ctx,
-            ctx_provs,
-            churn_gap_days=churn_gap_days,
-            burst_z_kappa=burst_z_kappa,
-            max_entity_degree=max_entity_degree,
-            n_null=n_null,
-            null_seed=null_seed,
-        )
+        ck = (cache_tag, b_key)
+        if cache is not None and ck in cache:
+            mf = cache[ck]
+        else:
+            c_ctx = c_allowed[c_allowed["vis_dt"] <= b_key]
+            if len(c_ctx) == 0:
+                continue
+            mf = build_causal_motif_features(
+                c_ctx,
+                ctx_provs,
+                churn_gap_days=churn_gap_days,
+                burst_z_kappa=burst_z_kappa,
+                max_entity_degree=max_entity_degree,
+                n_null=n_null,
+                null_seed=null_seed,
+            )
+            if cache is not None:
+                cache[ck] = mf
         frames.append(mf.reindex(grp_provs).fillna(0.0))
 
     if not frames:

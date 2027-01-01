@@ -222,15 +222,22 @@ def _horizon_step_indices(months_since_t0: np.ndarray, indices: np.ndarray, h_mo
     return out
 
 
-def _cutoff_bucket_map(providers: list[str], cutoffs: pd.Series) -> dict[pd.Timestamp, list[str]]:
-    """Floor each provider's cutoff to a 14-day boundary so ALL peer edges strictly obey `vis_dt <= t_cut(p)`."""
+def _cutoff_bucket_map(providers: list[str], cutoffs: pd.Series, bucket_freq: str = "M") -> dict[pd.Timestamp, list[str]]:
+    """Floor each provider's cutoff so ALL peer edges strictly obey `vis_dt <= b_key <= t_cut(p)`.
+
+    `bucket_freq="M"` (default) uses month-start floors (<=12 buckets, ~2x faster & half RAM).
+    `bucket_freq="14D"` uses bi-weekly floors (<=24 buckets).
+    """
     buckets: dict[pd.Timestamp, list[str]] = defaultdict(list)
     default_ts = cutoffs.min() if len(cutoffs) else pd.Timestamp("2009-01-01")
     for p in providers:
         ts = pd.Timestamp(cutoffs.get(p, default_ts))
         if pd.isna(ts):
             ts = default_ts
-        b_key = pd.Timestamp(year=ts.year, month=ts.month, day=1 if ts.day < 15 else 15)
+        if bucket_freq == "14D":
+            b_key = pd.Timestamp(year=ts.year, month=ts.month, day=1 if ts.day < 15 else 15)
+        else:
+            b_key = pd.Timestamp(year=ts.year, month=ts.month, day=1)
         buckets[b_key].append(p)
     return dict(sorted(buckets.items()))
 
@@ -244,12 +251,13 @@ def _strict_causal_pp_eval(
     target_providers: list[str],
     cutoffs: pd.Series,
     device: torch.device,
+    bucket_freq: str = "M",
 ) -> np.ndarray:
-    """Evaluate `StaticHomogGNN` strictly causally per 14-day cutoff bucket (zero future peer edges)."""
+    """Evaluate `StaticHomogGNN` strictly causally per cutoff bucket (zero future peer edges)."""
     model.eval()
     logits_out = np.zeros(len(target_providers), dtype=np.float64)
     t_pos = {p: i for i, p in enumerate(target_providers)}
-    buckets = _cutoff_bucket_map(target_providers, cutoffs)
+    buckets = _cutoff_bucket_map(target_providers, cutoffs, bucket_freq=bucket_freq)
     with torch.no_grad():
         for b_key, grp_p in buckets.items():
             c_ctx = claims_allowed[claims_allowed["vis_dt"] <= b_key]
@@ -271,6 +279,7 @@ def _run_static_homog(
     device: torch.device,
     epochs: int = 50,
     hidden_dim: int = 64,
+    bucket_freq: str = "M",
 ) -> tuple[dict[int, np.ndarray], dict[int, np.ndarray], dict[int, float]]:
     providers = labels["Provider"].astype(str).tolist()
     p_map = {p: i for i, p in enumerate(providers)}
@@ -304,7 +313,7 @@ def _run_static_homog(
             c_tr_all = claims_r[claims_r["Provider"].isin(tr_set)]
             c_va_all = claims_r[claims_r["Provider"].isin(va_set)]
             # Use median train cutoff for training graph OR bucketed per-epoch batches
-            tr_buckets = _cutoff_bucket_map(tr_p, cutoffs)
+            tr_buckets = _cutoff_bucket_map(tr_p, cutoffs, bucket_freq=bucket_freq)
             tr_graph_batches = []
             for b_key, grp_p in tr_buckets.items():
                 ei_b, ew_b = build_projected_pp_edges(c_tr_all[c_tr_all["vis_dt"] <= b_key], providers)
@@ -334,7 +343,7 @@ def _run_static_homog(
                         opt.step()
 
                     if (ep + 1) % 5 == 0 or ep == epochs - 1:
-                        lv = _strict_causal_pp_eval(model, c_va_all, x_t, providers, p_map, va_p, cutoffs, device)
+                        lv = _strict_causal_pp_eval(model, c_va_all, x_t, providers, p_map, va_p, cutoffs, device, bucket_freq=bucket_freq)
                         if np.isfinite(lv).all():
                             ap = float(average_precision_score(va_y, lv))
                             if ap > best_ap:
@@ -342,8 +351,8 @@ def _run_static_homog(
                                 best_state = _snapshot_state(model)
 
                 _restore_state(model, best_state, device)
-                lv_cal = _strict_causal_pp_eval(model, c_va_all, x_t, providers, p_map, va_p, cutoffs, device)
-                lt = _strict_causal_pp_eval(model, claims_r, x_t, providers, p_map, te_p, cutoffs, device)
+                lv_cal = _strict_causal_pp_eval(model, c_va_all, x_t, providers, p_map, va_p, cutoffs, device, bucket_freq=bucket_freq)
+                lt = _strict_causal_pp_eval(model, claims_r, x_t, providers, p_map, te_p, cutoffs, device, bucket_freq=bucket_freq)
                 platt = fit_platt_scaling(lv_cal, va_y, is_logit=True)
                 pv = apply_platt_scaling(lv_cal, platt, is_logit=True)
                 pt = apply_platt_scaling(lt, platt, is_logit=True)
@@ -386,10 +395,11 @@ def _run_static_hetero_pair(
     seeds: list[int],
     regime: str,
     device: torch.device,
-    epochs: int = 45,
+    epochs: int = 30,
     hidden_dim: int = 64,
     rare_code_min_freq: int = 5,
     max_code_hub_percentile: float = 99.0,
+    bucket_freq: str = "M",
     oof_dir: Path | None = None,
 ) -> tuple[
     dict[int, np.ndarray], dict[int, np.ndarray],
@@ -449,9 +459,10 @@ def _run_static_hetero_pair(
                 max_hub_percentile=max_code_hub_percentile,
             )
 
-            # Build strictly causal 14-day cutoff-bucketed graphs (NO future cross-provider edges!)
+            # Build strictly causal cutoff-bucketed graphs (NO future cross-provider edges!)
+            # Delay building `te_buckets` until after training finishes to cut peak CPU RAM ~33%.
             def _build_buckets(c_allowed: pd.DataFrame, target_p: list[str], fit_sc: RobustScaler | None = None):
-                b_map = _cutoff_bucket_map(target_p, cutoffs)
+                b_map = _cutoff_bucket_map(target_p, cutoffs, bucket_freq=bucket_freq)
                 raw_x = []
                 slices = []
                 for b_key, grp_p in b_map.items():
@@ -473,9 +484,9 @@ def _run_static_hetero_pair(
 
             tr_buckets, sc, f_p = _build_buckets(c_tr, tr_p, fit_sc=None)
             va_buckets, _, _ = _build_buckets(c_va, va_p, fit_sc=sc)
-            te_buckets, _, _ = _build_buckets(claims_r, te_p, fit_sc=sc)
             node_in_dims = {"P": f_p, "C": 9, "B": 7, "Phy": 4, "D": 2, "Pr": 2}
 
+            trained_states: list[tuple[str, int, dict[str, Any] | None, np.ndarray]] = []
             for arch in ("heterosage", "han"):
                 for s_i, seed in enumerate(seeds):
                     _set_seed(seed)
@@ -511,13 +522,21 @@ def _run_static_hetero_pair(
 
                     _restore_state(model, best_state, device)
                     lv_cal = _strict_causal_hetero_eval(model, va_buckets, p_map, va_p, device)
-                    lt = _strict_causal_hetero_eval(model, te_buckets, p_map, te_p, device)
-                    platt = fit_platt_scaling(lv_cal, va_y, is_logit=True)
-                    pv = apply_platt_scaling(lv_cal, platt, is_logit=True)
-                    oof_by_arch[arch][s_i, te_idx_np] = apply_platt_scaling(lt, platt, is_logit=True)
-                    thrs_by_arch[arch].append(select_best_f1_threshold(va_y, pv))
+                    trained_states.append((arch, s_i, best_state, lv_cal))
 
-            del tr_buckets, va_buckets, te_buckets
+            # Free train/val graphs BEFORE allocating test buckets (saves ~33-50% CPU RAM)
+            del tr_buckets, va_buckets
+            te_buckets, _, _ = _build_buckets(claims_r, te_p, fit_sc=sc)
+            for arch, s_i, best_state, lv_cal in trained_states:
+                model = StaticHeteroGNN(metadata, node_in_dims, hidden_dim=hidden_dim, arch=arch).to(device)
+                _restore_state(model, best_state, device)
+                lt = _strict_causal_hetero_eval(model, te_buckets, p_map, te_p, device)
+                platt = fit_platt_scaling(lv_cal, va_y, is_logit=True)
+                pv = apply_platt_scaling(lv_cal, platt, is_logit=True)
+                oof_by_arch[arch][s_i, te_idx_np] = apply_platt_scaling(lt, platt, is_logit=True)
+                thrs_by_arch[arch].append(select_best_f1_threshold(va_y, pv))
+
+            del te_buckets, trained_states
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
 
@@ -695,7 +714,16 @@ def _fmt_sec(sec: float) -> str:
     return f"{sec:.1f}s"
 
 
-def main(config_path: str = "configs/base.yaml", horizons: list[int] | None = None, seeds: list[int] | None = None) -> None:
+def main(
+    config_path: str = "configs/base.yaml",
+    horizons: list[int] | None = None,
+    seeds: list[int] | None = None,
+    bucket_freq: str = "M",
+    b3_epochs: int = 50,
+    b4_epochs: int = 30,
+    b5_epochs: int = 45,
+    models_filter: list[str] | None = None,
+) -> None:
     cfg = yaml.safe_load(Path(config_path).read_text())
     pdir = Path(cfg["data"]["processed_dir"])
     adir = Path(cfg["data"]["artifacts_dir"])
@@ -751,52 +779,57 @@ def main(config_path: str = "configs/base.yaml", horizons: list[int] | None = No
         print(f"[{key}] finished in {_fmt_sec(time.time() - ts)} (total elapsed={_fmt_sec(time.time() - t0)})", flush=True)
         return out, sd, th
 
-    all_gnn["B3_GraphSAGE"], all_seeds["B3_GraphSAGE"], all_thrs["B3_GraphSAGE"] = _run_or_load(
-        "B3_GraphSAGE", lambda: _run_static_homog(claims_r, bene, labels, splits, "sage", horizons, seeds, device)
-    )
-    all_gnn["B3_GAT"], all_seeds["B3_GAT"], all_thrs["B3_GAT"] = _run_or_load(
-        "B3_GAT", lambda: _run_static_homog(claims_r, bene, labels, splits, "gat", horizons, seeds, device)
-    )
-
-    p_b4_s = oof_dir / f"partial_B4_HeteroSAGE_regime_{regime}.npz"
-    p_b4_h = oof_dir / f"partial_B4_HAN_regime_{regime}.npz"
-    if p_b4_s.exists() and p_b4_h.exists():
-        ds, dh = np.load(p_b4_s, allow_pickle=True), np.load(p_b4_h, allow_pickle=True)
-        all_gnn["B4_HeteroSAGE"] = {h: ds[f"h{h}m"] for h in horizons}
-        all_gnn["B4_HAN"] = {h: dh[f"h{h}m"] for h in horizons}
-        all_seeds["B4_HeteroSAGE"] = {h: ds[f"h{h}m_seeds"] for h in horizons}
-        all_seeds["B4_HAN"] = {h: dh[f"h{h}m_seeds"] for h in horizons}
-        all_thrs["B4_HeteroSAGE"] = {h: float(v) for h, v in json.loads(str(ds["thresholds_json"])).items()}
-        all_thrs["B4_HAN"] = {h: float(v) for h, v in json.loads(str(dh["thresholds_json"])).items()}
-        print("[B4_HeteroSAGE & B4_HAN] REUSED cached partials", flush=True)
-    else:
-        ts = time.time()
-        print(f"[B4_HeteroSAGE & B4_HAN] started (elapsed={_fmt_sec(ts - t0)})...", flush=True)
-        (
-            all_gnn["B4_HeteroSAGE"], all_gnn["B4_HAN"],
-            all_seeds["B4_HeteroSAGE"], all_seeds["B4_HAN"],
-            all_thrs["B4_HeteroSAGE"], all_thrs["B4_HAN"],
-        ) = _run_static_hetero_pair(
-            claims, bene, labels, splits, horizons, seeds, regime, device,
-            rare_code_min_freq=int(cfg["features"]["rare_code_min_freq"]),
-            max_code_hub_percentile=float(cfg["features"]["max_code_hub_percentile"]),
-            oof_dir=oof_dir,
+    want = set(models_filter) if models_filter else {"B3", "B4", "B5"}
+    if "B3" in want:
+        all_gnn["B3_GraphSAGE"], all_seeds["B3_GraphSAGE"], all_thrs["B3_GraphSAGE"] = _run_or_load(
+            "B3_GraphSAGE", lambda: _run_static_homog(claims_r, bene, labels, splits, "sage", horizons, seeds, device, epochs=b3_epochs, bucket_freq=bucket_freq)
         )
-        for nm in ("B4_HeteroSAGE", "B4_HAN"):
-            np.savez_compressed(
-                oof_dir / f"partial_{nm}_regime_{regime}.npz",
-                providers=np.array(providers),
-                y=y_all,
-                thresholds_json=json.dumps({str(h): all_thrs[nm][h] for h in horizons}),
-                **{f"h{h}m": all_gnn[nm][h] for h in horizons},
-                **{f"h{h}m_seeds": all_seeds[nm][h] for h in horizons},
-            )
-        print(f"[B4_HeteroSAGE & B4_HAN] finished in {_fmt_sec(time.time() - ts)} (total elapsed={_fmt_sec(time.time() - t0)})", flush=True)
+        all_gnn["B3_GAT"], all_seeds["B3_GAT"], all_thrs["B3_GAT"] = _run_or_load(
+            "B3_GAT", lambda: _run_static_homog(claims_r, bene, labels, splits, "gat", horizons, seeds, device, epochs=b3_epochs, bucket_freq=bucket_freq)
+        )
 
-    all_gnn["B5_TempHomog"], all_seeds["B5_TempHomog"], all_thrs["B5_TempHomog"] = _run_or_load(
-        "B5_TempHomog",
-        lambda: _run_temporal_homog(claims, bene, labels, splits, horizons, seeds, regime, device, spatial_window_months=win_m),
-    )
+    if "B4" in want:
+        p_b4_s = oof_dir / f"partial_B4_HeteroSAGE_regime_{regime}.npz"
+        p_b4_h = oof_dir / f"partial_B4_HAN_regime_{regime}.npz"
+        if p_b4_s.exists() and p_b4_h.exists():
+            ds, dh = np.load(p_b4_s, allow_pickle=True), np.load(p_b4_h, allow_pickle=True)
+            all_gnn["B4_HeteroSAGE"] = {h: ds[f"h{h}m"] for h in horizons}
+            all_gnn["B4_HAN"] = {h: dh[f"h{h}m"] for h in horizons}
+            all_seeds["B4_HeteroSAGE"] = {h: ds[f"h{h}m_seeds"] for h in horizons}
+            all_seeds["B4_HAN"] = {h: dh[f"h{h}m_seeds"] for h in horizons}
+            all_thrs["B4_HeteroSAGE"] = {h: float(v) for h, v in json.loads(str(ds["thresholds_json"])).items()}
+            all_thrs["B4_HAN"] = {h: float(v) for h, v in json.loads(str(dh["thresholds_json"])).items()}
+            print("[B4_HeteroSAGE & B4_HAN] REUSED cached partials", flush=True)
+        else:
+            ts = time.time()
+            print(f"[B4_HeteroSAGE & B4_HAN] started (elapsed={_fmt_sec(ts - t0)})...", flush=True)
+            (
+                all_gnn["B4_HeteroSAGE"], all_gnn["B4_HAN"],
+                all_seeds["B4_HeteroSAGE"], all_seeds["B4_HAN"],
+                all_thrs["B4_HeteroSAGE"], all_thrs["B4_HAN"],
+            ) = _run_static_hetero_pair(
+                claims, bene, labels, splits, horizons, seeds, regime, device,
+                epochs=b4_epochs, bucket_freq=bucket_freq,
+                rare_code_min_freq=int(cfg["features"]["rare_code_min_freq"]),
+                max_code_hub_percentile=float(cfg["features"]["max_code_hub_percentile"]),
+                oof_dir=oof_dir,
+            )
+            for nm in ("B4_HeteroSAGE", "B4_HAN"):
+                np.savez_compressed(
+                    oof_dir / f"partial_{nm}_regime_{regime}.npz",
+                    providers=np.array(providers),
+                    y=y_all,
+                    thresholds_json=json.dumps({str(h): all_thrs[nm][h] for h in horizons}),
+                    **{f"h{h}m": all_gnn[nm][h] for h in horizons},
+                    **{f"h{h}m_seeds": all_seeds[nm][h] for h in horizons},
+                )
+            print(f"[B4_HeteroSAGE & B4_HAN] finished in {_fmt_sec(time.time() - ts)} (total elapsed={_fmt_sec(time.time() - t0)})", flush=True)
+
+    if "B5" in want:
+        all_gnn["B5_TempHomog"], all_seeds["B5_TempHomog"], all_thrs["B5_TempHomog"] = _run_or_load(
+            "B5_TempHomog",
+            lambda: _run_temporal_homog(claims, bene, labels, splits, horizons, seeds, regime, device, epochs=b5_epochs, spatial_window_months=win_m),
+        )
 
     summary: dict[str, Any] = {
         "regime": regime,
@@ -815,12 +848,25 @@ def main(config_path: str = "configs/base.yaml", horizons: list[int] | None = No
         reimb_map = c_tab.groupby("Provider", observed=True)["reimb_amt"].sum().to_dict()
         reimb_totals = np.array([float(reimb_map.get(p, 0.0)) for p in providers], dtype=np.float64)
         thr_h = {m: all_thrs[m][h] for m in all_gnn}
+        out_npz = oof_dir / f"gnn_baselines_regime_{regime}_h{h}m.npz"
+        merged_probs = {m: all_gnn[m][h] for m in all_gnn}
+        merged_thr = dict(thr_h)
+        if out_npz.exists():
+            prev = np.load(out_npz, allow_pickle=True)
+            for k in prev.files:
+                if k not in ("providers", "y", "thresholds_json") and k not in merged_probs:
+                    merged_probs[k] = prev[k]
+            if "thresholds_json" in prev.files:
+                prev_thr = json.loads(str(prev["thresholds_json"]))
+                for k, v in prev_thr.items():
+                    if k not in merged_thr:
+                        merged_thr[k] = float(v)
         np.savez_compressed(
-            oof_dir / f"gnn_baselines_regime_{regime}_h{h}m.npz",
+            out_npz,
             providers=np.array(providers),
             y=y_all,
-            thresholds_json=json.dumps(thr_h),
-            **{m: all_gnn[m][h] for m in all_gnn},
+            thresholds_json=json.dumps(merged_thr),
+            **merged_probs,
         )
         summary["horizons"][str(h)] = {}
         for m in all_gnn:
@@ -834,9 +880,35 @@ def main(config_path: str = "configs/base.yaml", horizons: list[int] | None = No
             summary["horizons"][str(h)][m] = met
     for m in all_gnn:
         summary["auec"][m] = compute_auec(horizons, [summary["horizons"][str(h)][m]["pr_auc"] for h in horizons])
-    (adir / f"baselines_gnn_regime_{regime}.json").write_text(json.dumps(summary, indent=2))
-    print(f"Saved Phase 2 GNN baselines in {_fmt_sec(summary['runtime_sec'])} -> {adir / f'baselines_gnn_regime_{regime}.json'}", flush=True)
+    out_json = adir / f"baselines_gnn_regime_{regime}.json"
+    if out_json.exists():
+        prev_sum = json.loads(out_json.read_text())
+        for hk, hdict in prev_sum.get("horizons", {}).items():
+            cur_h = summary["horizons"].setdefault(hk, {})
+            for mk, mval in hdict.items():
+                cur_h.setdefault(mk, mval)
+        for mk, aval in prev_sum.get("auec", {}).items():
+            summary["auec"].setdefault(mk, aval)
+    out_json.write_text(json.dumps(summary, indent=2))
+    print(f"Saved Phase 2 GNN baselines in {_fmt_sec(summary['runtime_sec'])} -> {out_json}", flush=True)
 
 
 if __name__ == "__main__":
-    main()
+    import argparse
+
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--config", default="configs/base.yaml")
+    parser.add_argument("--bucket-freq", choices=["M", "14D"], default="M")
+    parser.add_argument("--b3-epochs", type=int, default=50)
+    parser.add_argument("--b4-epochs", type=int, default=30)
+    parser.add_argument("--b5-epochs", type=int, default=45)
+    parser.add_argument("--models", nargs="+", choices=["B3", "B4", "B5"], default=None)
+    args = parser.parse_args()
+    main(
+        config_path=args.config,
+        bucket_freq=args.bucket_freq,
+        b3_epochs=args.b3_epochs,
+        b4_epochs=args.b4_epochs,
+        b5_epochs=args.b5_epochs,
+        models_filter=args.models,
+    )

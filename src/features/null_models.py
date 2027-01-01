@@ -71,8 +71,9 @@ def compute_bipartite_motif_null_z(
     entity_col: str,
     providers: list[str],
     max_entity_degree: int = 40,
-    n_null: int = 10,
-    swaps_per_edge: int = 4,
+    n_null: int = 4,
+    swaps_per_edge: int = 3,
+    max_swaps: int = 5000,
     seed: int = 42,
 ) -> pd.Series:
     """Compute degree-preserving, month-stratified null z-score for shared-entity co-occurrence.
@@ -104,7 +105,7 @@ def compute_bipartite_motif_null_z(
         v_arr = v_arr.astype(np.int64)
         obs += _weighted_shared_partner_counts(u_arr, v_arr, n_p, max_entity_degree=max_entity_degree)
 
-        n_swaps = min(max(len(u_arr) * swaps_per_edge, 10), 20000)
+        n_swaps = min(max(len(u_arr) * swaps_per_edge, 10), max_swaps)
         cur_u, cur_v = u_arr, v_arr
         for r in range(n_null):
             cur_u, cur_v = _bipartite_swap_randomize(cur_u, cur_v, n_swaps=n_swaps, rng=rng)
