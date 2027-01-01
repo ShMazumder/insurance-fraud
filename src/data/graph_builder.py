@@ -11,7 +11,9 @@ Causal shortcut edges (enable 2-layer cross-provider passing):
 Guarantees:
 - NO `NULL` mega-hubs (missing physician/code entries omitted as edges).
 - NO memorizable Provider/Claim ID embeddings (inductive features only).
-- Rare diagnosis/procedure codes (< min_freq in train fold) mapped to `UNK`.
+- Rare diagnosis/procedure codes (< min_freq in train fold) are mapped to index 0 (`__UNK__`)
+  and excluded from message-passing edges to prevent an `__UNK__` mega-hub; their presence
+  remains accounted for in claim-level `n_diag` / `n_proc` features.
 - High-degree hub codes capped via IDF / max_code_hub_percentile fit on train fold.
 - All edges strictly obey `vis_dt <= snapshot_end`.
 - Fully vectorized NumPy/pandas + `torch.from_numpy` (~25-40x faster than Python loops).
@@ -277,6 +279,7 @@ def build_snapshot_heterodata(
                     continue
                 normed = sub.astype(str).str.strip().str.removesuffix(".0")
                 mapped = normed.map(to_idx).fillna(0).to_numpy(dtype=np.int64)
+                # Rare/OOV codes (mapped == 0) are intentionally omitted as edges to avoid an UNK mega-hub.
                 nz = mapped > 0
                 if not nz.any():
                     continue

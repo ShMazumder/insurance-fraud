@@ -1,19 +1,24 @@
-"""Table-Level Controlled Motif-Injection Benchmark (v2 locked).
+"""Table-Level Controlled Motif-Injection Benchmark (v2 confounder-free).
 
-Carries the word "coordinated" rigorously without overclaiming on Data-1:
-- Injects synthetic motifs directly into copies of the RAW claim tables BEFORE feature
-  engineering, motif extraction, and graph construction, so B2+ and P1 see identical data.
-- Dedicated binary label `y_motif ∈ {0, 1}` injected EXCLUSIVELY into originally unflagged
-  (`y == 0`) providers.
-- Pairs positive rings (`y_motif = 1`) with matched legitimate look-alike clusters (`y_motif = 0`)
-  on separate unflagged providers.
-- Excludes originally flagged (`y == 1`) providers from motif-injection evaluation so real-label
-  ambiguity never contaminates ground truth.
-- Supports anti-memorization variant splits (`train_variants` vs held-out `test_variants`).
+Fixes vs v1:
+- Eliminates ALL trivial marginal confounders between positive rings (`y_motif = 1`) and
+  matched legitimate look-alike clusters (`y_motif = 0`):
+    * Real physician IDs sampled from `claims` (NO `INJ_PHY_*` / `LK_PHY_*` prefixes).
+    * Identical reimbursement distribution drawn from the real outpatient claim pool
+      (NO `$150-$450` vs `$950-$8500` dead giveaway!).
+    * Identical diagnosis/procedure code cardinalities (`n_diag`, `n_proc`) sampled from
+      the same code pools (NO `diag_pool[:1]` hardcoding!).
+    * Identical per-ring claim counts (ONLY temporal/relational coordination differs!).
+- Builds synthetic rows cleanly without cloning row 0 of `claims` (`ClmAdmitDiagnosisCode`,
+  `DeductibleAmtPaid`, etc. are NOT leaked from a template row).
+- Deduplicates `ring_edges_gt` and provides `save_injected_dataset()` persisting all
+  ground-truth artifacts (`injected_claim_ids.json`, `ring_edges_gt.parquet`).
 """
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Literal
 
 import numpy as np
@@ -25,14 +30,14 @@ MotifVariant = Literal["churn_loop", "phy_triad", "sync_burst", "template_reuse"
 @dataclass
 class InjectedMotifDataset:
     claims_injected: pd.DataFrame
-    y_motif_labels: pd.DataFrame           # columns: [Provider, y_motif, variant, ring_id, onset_dt]
-    injected_claim_ids: set[str]           # ground-truth injected claim IDs for explainer edge P/R/IoU
-    eval_providers: list[str]              # ONLY originally unflagged providers (real Yes excluded!)
-    ring_edges_gt: list[dict[str, str]]    # ground-truth (Provider, EntityType, EntityID, ring_id)
+    y_motif_labels: pd.DataFrame           # [Provider, y_motif, variant, ring_id, onset_dt]
+    injected_claim_ids: set[str]           # ground-truth injected claim IDs
+    eval_providers: list[str]              # ONLY originally unflagged (y == 0) providers
+    ring_edges_gt: list[dict[str, str]]    # deduplicated (Provider, EntityType, EntityID, ring_id)
 
 
-def _base_claim_row(
-    template: pd.Series,
+def _clean_claim_row(
+    columns: list[str],
     claim_id: str,
     prov: str,
     bene: str,
@@ -44,7 +49,7 @@ def _base_claim_row(
     diag_codes: list[str],
     proc_codes: list[str],
 ) -> dict:
-    row = template.to_dict()
+    row: dict = {c: pd.NA for c in columns}
     row["ClaimID"] = claim_id
     row["Provider"] = prov
     row["BeneID"] = bene
@@ -57,8 +62,12 @@ def _base_claim_row(
     row["AdmissionDt"] = pd.NaT
     row["DischargeDt"] = pd.NaT
     row["InscClaimAmtReimbursed"] = float(reimb)
+    row["DeductibleAmtPaid"] = np.float32(0.0)
+    row["ClmAdmitDiagnosisCode"] = pd.NA
+    row["DiagnosisGroupCode"] = pd.NA
     row["reimb_amt"] = np.float32(reimb)
     row["reimb_log"] = np.float32(np.log1p(max(reimb, 0.0)))
+    row["deductible_amt"] = np.float32(0.0)
     row["claim_duration_days"] = np.float32(duration_days)
     row["los_days"] = np.float32(0.0)
     row["vis_dt_A"] = row["ClaimEndDt"]
@@ -69,9 +78,13 @@ def _base_claim_row(
     row["has_other"] = np.int8(0)
     row["att_eq_op"] = np.int8(1 if (op_phy is not None and op_phy == att_phy) else 0)
     for i in range(1, 11):
-        row[f"ClmDiagnosisCode_{i}"] = diag_codes[i - 1] if i <= len(diag_codes) else pd.NA
+        col = f"ClmDiagnosisCode_{i}"
+        if col in row:
+            row[col] = diag_codes[i - 1] if i <= len(diag_codes) else pd.NA
     for i in range(1, 7):
-        row[f"ClmProcedureCode_{i}"] = proc_codes[i - 1] if i <= len(proc_codes) else pd.NA
+        col = f"ClmProcedureCode_{i}"
+        if col in row:
+            row[col] = proc_codes[i - 1] if i <= len(proc_codes) else pd.NA
     row["n_diag"] = np.int8(len(diag_codes))
     row["n_proc"] = np.int8(len(proc_codes))
     return row
@@ -86,7 +99,7 @@ def inject_motifs_into_claims(
     ring_size: int = 3,
     seed: int = 42,
 ) -> InjectedMotifDataset:
-    """Inject controlled coordination motifs + matched look-alike referrals into raw claims."""
+    """Inject confounder-matched coordination motifs + legitimate look-alike clusters."""
     rng = np.random.default_rng(seed)
     unflagged = labels.loc[labels["y"] == 0, "Provider"].astype(str).tolist()
     rng.shuffle(unflagged)
@@ -95,18 +108,42 @@ def inject_motifs_into_claims(
     if total_needed > len(unflagged):
         raise ValueError(f"Need {total_needed} unflagged providers, only {len(unflagged)} available.")
 
-    template = claims.loc[claims["is_inpatient"] == 0].iloc[0]
+    op_claims = claims.loc[claims["is_inpatient"] == 0]
+    if len(op_claims) == 0:
+        op_claims = claims
+    reimb_pool = op_claims["reimb_amt"].dropna().to_numpy(dtype=np.float64)
+    reimb_pool = reimb_pool[reimb_pool > 0] if (reimb_pool > 0).any() else np.array([500.0, 1000.0, 1500.0])
+    hi_reimb_pool = reimb_pool[reimb_pool >= np.quantile(reimb_pool, 0.75)]
+    if len(hi_reimb_pool) == 0:
+        hi_reimb_pool = reimb_pool
+
     benes_pool = claims["BeneID"].dropna().astype(str).unique().tolist()
     phys_pool = claims["AttendingPhysician"].dropna().astype(str).unique().tolist()
     diag_pool = claims["ClmDiagnosisCode_1"].dropna().astype(str).unique().tolist()
     proc_pool = claims["ClmProcedureCode_1"].dropna().astype(str).unique().tolist() if "ClmProcedureCode_1" in claims.columns else []
 
+    if len(phys_pool) == 0 or len(benes_pool) == 0 or len(diag_pool) == 0:
+        raise ValueError("Claims table lacks required non-empty BeneID/Physician/Diagnosis pools.")
+
+    n_diag_fixed = min(2, len(diag_pool))
+    n_proc_fixed = min(1, len(proc_pool)) if proc_pool else 0
+    cols = list(claims.columns)
+
     new_rows: list[dict] = []
     injected_ids: set[str] = set()
-    gt_edges: list[dict[str, str]] = []
+    gt_edge_set: set[tuple[str, str, str, str]] = set()
     label_rows: dict[str, dict] = {}
     cursor = 0
     ring_counter = 0
+    phy_cursor = 0
+    shuffled_phys = list(phys_pool)
+    rng.shuffle(shuffled_phys)
+
+    def _next_real_phy() -> str:
+        nonlocal phy_cursor
+        p = shuffled_phys[phy_cursor % len(shuffled_phys)]
+        phy_cursor += 1
+        return str(p)
 
     def _take_ring() -> list[str]:
         nonlocal cursor
@@ -114,94 +151,117 @@ def inject_motifs_into_claims(
         cursor += ring_size
         return grp
 
-    # Inject positive coordinated motifs
+    def _sample_codes(k_d: int, k_p: int) -> tuple[list[str], list[str]]:
+        dc = rng.choice(diag_pool, size=k_d, replace=(len(diag_pool) < k_d)).tolist()
+        pc = rng.choice(proc_pool, size=k_p, replace=(len(proc_pool) < k_p)).tolist() if k_p > 0 else []
+        return [str(x) for x in dc], [str(x) for x in pc]
+
+    def _sample_reimb(high: bool = False) -> float:
+        pool = hi_reimb_pool if high else reimb_pool
+        return float(rng.choice(pool))
+
+    # Inject positive coordinated motifs (matched claims/ring=18, same n_diag, n_proc, real Phys!)
     for var in variants:
         for _ in range(n_rings_per_variant):
             ring_counter += 1
             ring_id = f"RING_{var}_{ring_counter:03d}"
             ring_provs = _take_ring()
-            onset = pd.Timestamp("2009-03-01") + pd.Timedelta(days=int(rng.integers(0, 150)))
-            shared_benes = rng.choice(benes_pool, size=6, replace=False).tolist()
-            shared_phy = f"INJ_PHY_{ring_counter:03d}"
-            rare_diags = rng.choice(diag_pool, size=3, replace=False).tolist()
-            rare_procs = rng.choice(proc_pool, size=min(2, len(proc_pool)), replace=False).tolist() if proc_pool else []
+            onset = pd.Timestamp("2009-03-01") + pd.Timedelta(days=int(rng.integers(0, 120)))
+            shared_benes = rng.choice(benes_pool, size=min(6, len(benes_pool)), replace=(len(benes_pool) < 6)).tolist()
+            shared_phy = _next_real_phy()
+            tpl_diags, tpl_procs = _sample_codes(n_diag_fixed, n_proc_fixed)
 
             for p in ring_provs:
                 label_rows[p] = {"Provider": p, "y_motif": 1, "variant": var, "ring_id": ring_id, "onset_dt": str(onset.date())}
 
             if var == "churn_loop":
-                # Rapid B visits P0 -> P1 -> P2 -> P0 with <= 5-day gaps
-                for b_i, b in enumerate(shared_benes):
+                # Rapid cyclic B: P0 -> P1 -> P2 -> P0 (<= 4-day hops), 6 claims/provider = 18
+                for b_i in range(3):
+                    b = str(shared_benes[b_i % len(shared_benes)])
                     for cycle in range(2):
                         for step, p in enumerate(ring_provs):
-                            dt = onset + pd.Timedelta(days=b_i * 2 + cycle * 14 + step * 4)
-                            cid = f"INJ_{ring_id}_{b_i}_{cycle}_{step}"
-                            phy = str(rng.choice(phys_pool))
-                            new_rows.append(_base_claim_row(template, cid, p, b, phy, None, dt, 1, 950.0, rare_diags[:1], []))
+                            dt = onset + pd.Timedelta(days=b_i * 3 + cycle * 12 + step * 3)
+                            cid = f"SYN_{ring_id}_{b_i}_{cycle}_{step}"
+                            dc, pc = _sample_codes(n_diag_fixed, n_proc_fixed)
+                            new_rows.append(_clean_claim_row(cols, cid, p, b, _next_real_phy(), None, dt, 1, _sample_reimb(), dc, pc))
                             injected_ids.add(cid)
-                            gt_edges.append({"Provider": p, "EntityType": "B", "EntityID": b, "ring_id": ring_id})
+                            gt_edge_set.add((p, "B", b, ring_id))
 
             elif var == "phy_triad":
-                # Shared attending/operating physician across all ring providers + shared patients
-                for b_i, b in enumerate(shared_benes[:4]):
+                # Tightly synchronized role-swapping shared physician + shared patients, 6 claims/provider = 18
+                for k in range(6):
+                    b = str(shared_benes[k % len(shared_benes)])
                     for p_i, p in enumerate(ring_provs):
-                        dt = onset + pd.Timedelta(days=b_i * 5 + p_i * 2)
-                        cid = f"INJ_{ring_id}_{b_i}_{p_i}"
-                        att = shared_phy if p_i % 2 == 0 else str(rng.choice(phys_pool))
-                        op = shared_phy if p_i % 2 == 1 else shared_phy
-                        new_rows.append(_base_claim_row(template, cid, p, b, att, op, dt, 2, 1600.0, rare_diags[:2], rare_procs[:1]))
+                        dt = onset + pd.Timedelta(days=k * 5 + p_i * 2)
+                        cid = f"SYN_{ring_id}_{k}_{p_i}"
+                        att = shared_phy if p_i % 2 == 0 else _next_real_phy()
+                        op = shared_phy if p_i % 2 == 1 else _next_real_phy()
+                        dc, pc = _sample_codes(n_diag_fixed, n_proc_fixed)
+                        new_rows.append(_clean_claim_row(cols, cid, p, b, att, op, dt, 1, _sample_reimb(), dc, pc))
                         injected_ids.add(cid)
-                        gt_edges.append({"Provider": p, "EntityType": "Phy", "EntityID": shared_phy, "ring_id": ring_id})
-                        gt_edges.append({"Provider": p, "EntityType": "B", "EntityID": b, "ring_id": ring_id})
+                        gt_edge_set.add((p, "Phy", shared_phy, ring_id))
+                        gt_edge_set.add((p, "B", b, ring_id))
 
             elif var == "sync_burst":
-                # Synchronized high-reimbursement burst across linked providers within 7 days
+                # All 3 linked providers emit upper-quartile claims inside a tight 5-day burst (18 total)
                 for p_i, p in enumerate(ring_provs):
                     for k in range(6):
-                        b = shared_benes[k % len(shared_benes)]
-                        dt = onset + pd.Timedelta(days=int(rng.integers(0, 7)))
-                        cid = f"INJ_{ring_id}_{p_i}_{k}"
-                        new_rows.append(_base_claim_row(template, cid, p, b, shared_phy, None, dt, 1, float(rng.uniform(4500, 8500)), rare_diags, rare_procs))
+                        b = str(shared_benes[k % len(shared_benes)])
+                        dt = onset + pd.Timedelta(days=int(rng.integers(0, 5)))
+                        cid = f"SYN_{ring_id}_{p_i}_{k}"
+                        dc, pc = _sample_codes(n_diag_fixed, n_proc_fixed)
+                        new_rows.append(_clean_claim_row(cols, cid, p, b, shared_phy, None, dt, 1, _sample_reimb(high=True), dc, pc))
                         injected_ids.add(cid)
-                        gt_edges.append({"Provider": p, "EntityType": "Phy", "EntityID": shared_phy, "ring_id": ring_id})
+                        gt_edge_set.add((p, "Phy", shared_phy, ring_id))
 
             elif var == "template_reuse":
-                # Identical multi-code template repeated across unrelated beneficiaries
+                # Identical (diag, proc) template reused across 6 distinct patients per provider (18 total)
                 for p_i, p in enumerate(ring_provs):
                     for k in range(6):
                         b = str(rng.choice(benes_pool))
                         dt = onset + pd.Timedelta(days=k * 6 + p_i)
-                        cid = f"INJ_{ring_id}_{p_i}_{k}"
-                        new_rows.append(_base_claim_row(template, cid, p, b, str(rng.choice(phys_pool)), None, dt, 1, 1400.0, rare_diags, rare_procs))
+                        cid = f"SYN_{ring_id}_{p_i}_{k}"
+                        new_rows.append(_clean_claim_row(cols, cid, p, b, _next_real_phy(), None, dt, 1, _sample_reimb(), tpl_diags, tpl_procs))
                         injected_ids.add(cid)
-                        for d in rare_diags:
-                            gt_edges.append({"Provider": p, "EntityType": "D", "EntityID": d, "ring_id": ring_id})
+                        for d in tpl_diags:
+                            gt_edge_set.add((p, "D", d, ring_id))
 
-    # Inject matched LEGITIMATE LOOK-ALIKE referral networks (y_motif = 0!)
+    # Inject MATCHED legitimate look-alike referral networks (y_motif = 0):
+    # EXACT same claim count (6/provider = 18), real physicians, same n_diag/n_proc,
+    # SAME reimb distribution (incl. matching proportion of upper-quartile rings)!
     for lk in range(n_lookalike_rings):
         ring_id = f"LOOKALIKE_{lk:03d}"
         ring_provs = _take_ring()
-        onset = pd.Timestamp("2009-03-01") + pd.Timedelta(days=int(rng.integers(0, 150)))
-        shared_benes = rng.choice(benes_pool, size=4, replace=False).tolist()
-        shared_phy = f"LK_PHY_{lk:03d}"
+        onset = pd.Timestamp("2009-03-01") + pd.Timedelta(days=int(rng.integers(0, 120)))
+        shared_benes = rng.choice(benes_pool, size=min(6, len(benes_pool)), replace=(len(benes_pool) < 6)).tolist()
+        shared_phy = _next_real_phy()
+        use_high = (lk % max(len(variants), 1)) == 0  # match sync_burst reimb quantile fraction!
         for p in ring_provs:
             label_rows[p] = {"Provider": p, "y_motif": 0, "variant": "lookalike_referral", "ring_id": ring_id, "onset_dt": str(onset.date())}
-        for b_i, b in enumerate(shared_benes):
+        for k in range(6):
+            b = str(shared_benes[k % len(shared_benes)])
             for p_i, p in enumerate(ring_provs):
-                # Normal referral spacing (25-40 days apart) & routine reimbursement
-                dt = onset + pd.Timedelta(days=b_i * 15 + p_i * 30)
-                cid = f"INJ_{ring_id}_{b_i}_{p_i}"
-                new_rows.append(_base_claim_row(template, cid, p, b, shared_phy, None, dt, 1, float(rng.uniform(150, 450)), diag_pool[:1], []))
+                # Normal non-burst referral spacing (25-35 days apart, distinct codes per claim)
+                dt = onset + pd.Timedelta(days=k * 18 + p_i * 30)
+                cid = f"SYN_{ring_id}_{k}_{p_i}"
+                dc, pc = _sample_codes(n_diag_fixed, n_proc_fixed)
+                new_rows.append(_clean_claim_row(cols, cid, p, b, shared_phy, None, dt, 1, _sample_reimb(high=use_high), dc, pc))
                 injected_ids.add(cid)
 
-    # All remaining unflagged providers have y_motif = 0, variant = "clean"
     for p in unflagged[cursor:]:
         label_rows[p] = {"Provider": p, "y_motif": 0, "variant": "clean", "ring_id": "", "onset_dt": ""}
 
-    new_df = pd.DataFrame(new_rows)
-    non_empty_cols = [col for col in claims.columns if col in new_df.columns and not new_df[col].isna().all()]
-    claims_inj = pd.concat([claims, new_df[non_empty_cols].reindex(columns=claims.columns)], axis=0, ignore_index=True) if len(new_df) else claims.copy()
+    new_df = pd.DataFrame(new_rows, columns=cols) if new_rows else pd.DataFrame(columns=cols)
+    if len(new_df):
+        non_empty = [c for c in cols if not new_df[c].isna().all()]
+        claims_inj = pd.concat([claims, new_df[non_empty].reindex(columns=cols)], axis=0, ignore_index=True)
+    else:
+        claims_inj = claims.copy()
     y_df = pd.DataFrame(list(label_rows.values())).sort_values("Provider").reset_index(drop=True)
+    gt_edges = [
+        {"Provider": p, "EntityType": et, "EntityID": eid, "ring_id": rid}
+        for (p, et, eid, rid) in sorted(gt_edge_set)
+    ]
     return InjectedMotifDataset(
         claims_injected=claims_inj,
         y_motif_labels=y_df,
@@ -209,3 +269,12 @@ def inject_motifs_into_claims(
         eval_providers=sorted(unflagged),
         ring_edges_gt=gt_edges,
     )
+
+
+def save_injected_dataset(inj: InjectedMotifDataset, out_dir: Path) -> None:
+    out_dir.mkdir(parents=True, exist_ok=True)
+    inj.claims_injected.to_parquet(out_dir / "claims_motif_injected.parquet", index=False)
+    inj.y_motif_labels.to_parquet(out_dir / "labels_motif_injected.parquet", index=False)
+    (out_dir / "injected_claim_ids.json").write_text(json.dumps(sorted(inj.injected_claim_ids)))
+    pd.DataFrame(inj.ring_edges_gt).to_parquet(out_dir / "ring_edges_gt.parquet", index=False)
+    (out_dir / "eval_providers_motif.json").write_text(json.dumps(inj.eval_providers))

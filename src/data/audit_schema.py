@@ -39,6 +39,24 @@ def verify_raw_files(raw_dir: Path, expected_files: dict[str, dict[str, Any]]) -
             "sha256": actual_sha,
             "expected_sha256": spec["sha256"],
         }
+    def _phys_union(dfs: list[tuple[pd.DataFrame, list[str]]]) -> int:
+        all_ids: set[str] = set()
+        for df, cols in dfs:
+            for c in cols:
+                all_ids.update(df[c].dropna().astype(str).unique())
+        return len(all_ids)
+
+    admit_diag_stats = {}
+    for tag, df in (("ip", ip), ("op", op)):
+        if "ClmAdmitDiagnosisCode" in df.columns:
+            admit_diag_stats[tag] = {
+                "present": True,
+                "null_count": int(df["ClmAdmitDiagnosisCode"].isna().sum()),
+                "non_null_pct": float(df["ClmAdmitDiagnosisCode"].notna().mean() * 100.0),
+            }
+        else:
+            admit_diag_stats[tag] = {"present": False, "null_count": len(df), "non_null_pct": 0.0}
+
     return {"all_ok": all_ok, "files": results}
 
 
@@ -112,6 +130,24 @@ def audit_tables(raw_dir: Path) -> dict[str, Any]:
     chronic_cols = [c for c in bene.columns if c.startswith("ChronicCond_")]
     chronic_vals = {c: sorted(bene[c].dropna().unique().tolist())[:5] for c in chronic_cols}
 
+    def _phys_union(dfs: list[tuple[pd.DataFrame, list[str]]]) -> int:
+        all_ids: set[str] = set()
+        for df, cols in dfs:
+            for c in cols:
+                all_ids.update(df[c].dropna().astype(str).unique())
+        return len(all_ids)
+
+    admit_diag_stats = {}
+    for tag, df in (("ip", ip), ("op", op)):
+        if "ClmAdmitDiagnosisCode" in df.columns:
+            admit_diag_stats[tag] = {
+                "present": True,
+                "null_count": int(df["ClmAdmitDiagnosisCode"].isna().sum()),
+                "non_null_pct": float(df["ClmAdmitDiagnosisCode"].notna().mean() * 100.0),
+            }
+        else:
+            admit_diag_stats[tag] = {"present": False, "null_count": len(df), "non_null_pct": 0.0}
+
     return {
         "columns": {
             "Train.csv": list(labels.columns),
@@ -136,12 +172,16 @@ def audit_tables(raw_dir: Path) -> dict[str, Any]:
             "labels_exact_dups": int(labels.duplicated().sum()),
             "unique_diag_codes": len(diag_vocab),
             "unique_proc_codes": len(proc_vocab),
+            "unique_physicians_total": _phys_union([(ip, phys_cols_ip), (op, phys_cols_op)]),
+            "claim_id_null_ip": int(ip["ClaimID"].isna().sum()),
+            "claim_id_null_op": int(op["ClaimID"].isna().sum()),
             "unique_providers_in_claims": len(set(ip["Provider"].astype(str)) | set(op["Provider"].astype(str))),
         },
         "has_admit_diag_code": {
             "ip": "ClmAdmitDiagnosisCode" in ip.columns,
             "op": "ClmAdmitDiagnosisCode" in op.columns,
         },
+        "admit_diag_code_stats": admit_diag_stats,
         "has_diag_group_code": {
             "ip": "DiagnosisGroupCode" in ip.columns,
             "op": "DiagnosisGroupCode" in op.columns,
@@ -198,8 +238,9 @@ def render_markdown_report(hash_report: dict[str, Any], audit: dict[str, Any]) -
         f"- **Inpatient claims:** `{c['ip_rows']}` (exact dups: `{c['ip_exact_dups']}`)",
         f"- **Outpatient claims:** `{c['op_rows']}` (exact dups: `{c['op_exact_dups']}`)",
         f"- **ClaimID overlap (IP ∩ OP):** `{c['claim_id_overlap_ip_op']}`",
-        f"- **Unique diagnosis codes:** `{c['unique_diag_codes']}` | **Unique procedure codes:** `{c['unique_proc_codes']}`",
-        f"- **`ClmAdmitDiagnosisCode` present:** IP=`{audit['has_admit_diag_code']['ip']}`, OP=`{audit['has_admit_diag_code']['op']}`",
+        f"- **Unique diagnosis codes:** `{c['unique_diag_codes']}` | **Unique procedure codes:** `{c['unique_proc_codes']}` | **Unique physicians (union IP∪OP):** `{c.get('unique_physicians_total', 'N/A')}`",
+        f"- **Null ClaimIDs:** IP=`{c.get('claim_id_null_ip', 'N/A')}`, OP=`{c.get('claim_id_null_op', 'N/A')}`",
+        f"- **`ClmAdmitDiagnosisCode` present:** IP=`{audit['has_admit_diag_code']['ip']}` (`{audit.get('admit_diag_code_stats', {}).get('ip', {}).get('non_null_pct', 0.0):.2f}%` non-null), OP=`{audit['has_admit_diag_code']['op']}` (`{audit.get('admit_diag_code_stats', {}).get('op', {}).get('non_null_pct', 0.0):.2f}%` non-null)",
         f"- **Beneficiary `DOD` present:** `{audit['beneficiary_encodings']['has_dod']}` | **Annual amt cols:** `{audit['beneficiary_encodings']['annual_amt_cols']}`",
         "",
         "## 3. Date Coverage & Anomalies",

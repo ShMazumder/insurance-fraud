@@ -87,9 +87,12 @@ def build_canonical_tables(
     ip["is_inpatient"] = np.int8(1)
     op["is_inpatient"] = np.int8(0)
 
-    # Prefix ClaimID whenever IP/OP collide (or always prefix consistently for lossless union)
-    ip["ClaimID"] = "IP_" + _clean_id_series(ip["ClaimID"]).astype(str)
-    op["ClaimID"] = "OP_" + _clean_id_series(op["ClaimID"]).astype(str)
+    # Prefix ClaimID safely without stringifying missing values into "IP_<NA>"
+    for prefix, df in (("IP_", ip), ("OP_", op)):
+        clean_cid = _clean_id_series(df["ClaimID"])
+        if clean_cid.isna().any():
+            raise ValueError(f"Missing ClaimID detected in {prefix.rstrip('_')} table ({int(clean_cid.isna().sum())} rows).")
+        df["ClaimID"] = prefix + clean_cid.astype(str)
 
     # Align columns for vertical union
     all_cols = sorted(set(ip.columns) | set(op.columns))
@@ -177,7 +180,11 @@ def apply_visibility_regime(claims: pd.DataFrame, regime: Regime) -> pd.DataFram
         for c in ["ClaimEndDt", "DischargeDt"]:
             if c in out.columns:
                 out[c] = pd.NaT
-        mask_ids = ["OperatingPhysician"] + [c for c in PROC_COLS if c in out.columns] + [c for c in DIAG_COLS if c in out.columns]
+        mask_ids = (
+            ["OperatingPhysician", "DiagnosisGroupCode"]
+            + [c for c in PROC_COLS if c in out.columns]
+            + [c for c in DIAG_COLS if c in out.columns]
+        )
         for c in mask_ids:
             if c in out.columns:
                 out[c] = pd.NA

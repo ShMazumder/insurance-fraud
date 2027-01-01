@@ -3,8 +3,8 @@
 **Project:** *Explainable Temporal Heterogeneous Graph Learning for Early Detection of Potentially Coordinated Healthcare Insurance Fraud*  
 **Target Venue:** *Discover Applied Sciences* (Springer Nature)  
 **Review Date:** 27 December 2026  
-**Reviewed Inputs:** [PROMPT.MD](file:///Users/rohansmac/Documents/projects/insurance-fraud/PROMPT.MD), [GEMINI-PLAN.MD](file:///Users/rohansmac/Documents/projects/insurance-fraud/GEMINI-PLAN.MD), [CLAUDES-PLAN.md](file:///Users/rohansmac/Documents/projects/insurance-fraud/CLAUDES-PLAN.md), [CHATGPTS-PLAN.MD](file:///Users/rohansmac/Documents/projects/insurance-fraud/CHATGPTS-PLAN.MD)  
-**Locked Output:** [FINAL-PLAN.MD](file:///Users/rohansmac/Documents/projects/insurance-fraud/FINAL-PLAN.MD)
+**Reviewed Inputs:** [PROMPT.MD](PROMPT.MD), [GEMINI-PLAN.MD](GEMINI-PLAN.MD), [CLAUDES-PLAN.md](CLAUDES-PLAN.md), [CHATGPTS-PLAN.MD](CHATGPTS-PLAN.MD)  
+**Locked Output:** [FINAL-PLAN.MD](FINAL-PLAN.MD)
 
 ---
 
@@ -17,7 +17,7 @@
 | **Best Scientific Judgment & Reviewer Defense** | **Claude** (`CLAUDES-PLAN.md`) — sharpest epistemic honesty, catches overclaiming traps, designs the best ground-truth motif-injection test, pre-registers success criteria, and stays lean. |
 | **Best Engineering, Math & Evaluation Completeness** | **Gemini** (`GEMINI-PLAN.MD`) — catches the 4-hop Claim-reification depth trap, prevents `NULL` mega-hubs and ID-memorization bugs, defines calibration/stability/bootstrap/Holm–Bonferroni rigor, and maps a clean codebase & execution plan. |
 | **Best Literature Anchoring & Data-Pipeline Semantics** | **ChatGPT** (`CHATGPTS-PLAN.MD`) — brings 5 verified directly relevant papers (including `HTGExplainer`), correctly flags `ClaimEndDt ≠ settlement date`, warns against horizontal outer-merge & SMOTE on graphs, and adds beneficiary-attribute fairness ablations. |
-| **Decision for Implementation Lock** | **Synthesize into [FINAL-PLAN.MD](file:///Users/rohansmac/Documents/projects/insurance-fraud/FINAL-PLAN.MD):** use **Claude's scope discipline & MVP architecture (`HGT + GRU`)** + **Gemini's engineering, anti-leakage & statistical scaffold** + **ChatGPT's verified literature, timestamp semantics, and fairness/pipeline catches**—with three critical bugs fixed. |
+| **Decision for Implementation Lock** | **Synthesize into [FINAL-PLAN.MD](FINAL-PLAN.MD):** use **Claude's scope discipline & MVP architecture (`HGT + GRU`)** + **Gemini's engineering, anti-leakage & statistical scaffold** + **ChatGPT's verified literature, timestamp semantics, and fairness/pipeline catches**—with three critical bugs fixed. |
 
 ---
 
@@ -109,4 +109,4 @@ Do **not** write a single line of PyTorch/HGT code until these 4 Phase-0 deliver
 ## 7. Revision Log (v2 — Post-Claude Review, 27 December 2026)
 
 1. Corrected weighted totals from exact arithmetic (`0.20, 0.15, 0.20, 0.20, 0.15, 0.10`): **Claude 8.20**, **Gemini 7.68 (7.675)**, **ChatGPT 7.68 (7.675)** — Gemini and ChatGPT tie for second; first place unchanged.
-2. Noted all 7 methodological fixes applied in [FINAL-PLAN.MD](file:///Users/rohansmac/Documents/projects/insurance-fraud/FINAL-PLAN.MD) v2: stricter Regime B intake masking, removed 5-fold Wilcoxon (`min p = 0.0625`), fixed `B2+` success-criterion wording, added `P–D`/`P–Pr` causal shortcuts, table-level motif injection + clean binary label, `ES`/2-snapshot edge cases, and tightened paper scope (dropped `P2`/`P3`, core 5 ablations + PGExplainer/occlusion fallback).
+2. Noted all 7 methodological fixes applied in [FINAL-PLAN.MD](FINAL-PLAN.MD) v2: stricter Regime B intake masking, removed 5-fold Wilcoxon (`min p = 0.0625`), fixed `B2+` success-criterion wording, added `P–D`/`P–Pr` causal shortcuts, table-level motif injection + clean binary label, `ES`/2-snapshot edge cases, and tightened paper scope (dropped `P2`/`P3`, core 5 ablations + PGExplainer/occlusion fallback).

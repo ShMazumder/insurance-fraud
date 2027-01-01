@@ -1,7 +1,9 @@
-# Phase 0 Audit Report (Pre-Dataset Download)
+# Phase 0 Audit Report (Pre-Dataset Download — Historical Snapshot)
+
+> **Status Update:** This pre-download report is preserved as a historical record of the Mendeley API query and `rohansoni634` repo audit. The 4 raw CSVs were subsequently downloaded manually and SHA-256 verified in [DATA_AUDIT.md](DATA_AUDIT.md) and [data_audit.json](data_audit.json).
 
 **Date:** 27 December 2026  
-**Plan Reference:** [FINAL-PLAN.MD](file:///Users/rohansmac/Documents/projects/insurance-fraud/FINAL-PLAN.MD) (v2)
+**Plan Reference:** [FINAL-PLAN.MD](../FINAL-PLAN.MD) (v2)
 
 ---
 

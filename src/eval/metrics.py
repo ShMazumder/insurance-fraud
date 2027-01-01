@@ -114,7 +114,7 @@ def compute_auec(horizons_months: list[int], pr_aucs: list[float]) -> float:
         return float(p.mean()) if len(p) else 0.0
     order = np.argsort(h)
     h, p = h[order], p[order]
-    _trapz = getattr(np, "trapezoid", np.trapz)
+    _trapz = np.trapezoid if hasattr(np, "trapezoid") else np.trapz
     return float(_trapz(p, h) / (h[-1] - h[0]))
 
 
@@ -244,3 +244,118 @@ def holm_bonferroni(p_values: dict[str, float]) -> dict[str, float]:
         running_max = max(running_max, val)
         adj[name] = float(running_max)
     return adj
+
+
+def fit_platt_scaling(scores_val: np.ndarray, y_val: np.ndarray, is_logit: bool = True) -> tuple[float, float]:
+    """Post-hoc Platt calibration `p = sigmoid(a * z + b)` fit on validation set.
+
+    Unlike single-scalar temperature scaling, Platt scaling corrects base-rate shifts
+    caused by class-weighted BCE, `class_weight="balanced"`, or Focal Loss.
+    """
+    from scipy.optimize import minimize
+
+    z = np.asarray(scores_val, dtype=np.float64)
+    y = np.asarray(y_val, dtype=np.float64)
+    if not is_logit:
+        zc = np.clip(z, 1e-6, 1.0 - 1e-6)
+        z = np.log(zc / (1.0 - zc))
+    if len(y) == 0 or len(np.unique(y)) < 2:
+        return 1.0, 0.0
+
+    def nll(params: np.ndarray) -> float:
+        a, b = params
+        lin = np.clip(a * z + b, -30.0, 30.0)
+        p = 1.0 / (1.0 + np.exp(-lin))
+        # Mild L2 regularization on slope to avoid overfitting small val folds
+        reg = 1e-4 * ((a - 1.0) ** 2 + b ** 2)
+        return float(-np.mean(y * np.log(p + 1e-12) + (1.0 - y) * np.log(1.0 - p + 1e-12)) + reg)
+
+    res = minimize(nll, x0=np.array([1.0, 0.0]), method="BFGS")
+    a, b = float(res.x[0]), float(res.x[1])
+    if not (np.isfinite(a) and np.isfinite(b)) or a <= 0.0:
+        return 1.0, 0.0
+    return float(np.clip(a, 0.05, 20.0)), float(np.clip(b, -50.0, 50.0))
+
+
+def apply_platt_scaling(scores: np.ndarray, params: tuple[float, float], is_logit: bool = True) -> np.ndarray:
+    z = np.asarray(scores, dtype=np.float64)
+    if not is_logit:
+        zc = np.clip(z, 1e-6, 1.0 - 1e-6)
+        z = np.log(zc / (1.0 - zc))
+    a, b = params
+    lin = np.clip(a * z + b, -30.0, 30.0)
+    return 1.0 / (1.0 + np.exp(-lin))
+
+
+def _delong_structural_components(pos: np.ndarray, neg: np.ndarray) -> tuple[float, np.ndarray, np.ndarray]:
+    """Compute AUC and DeLong placement values V10 (positives) and V01 (negatives)."""
+    m, n = len(pos), len(neg)
+    # Vectorized via sorting for O((m+n) log(m+n)) runtime
+    order_neg = np.sort(neg)
+    # For each pos score x: count(neg < x) + 0.5 * count(neg == x)
+    lt = np.searchsorted(order_neg, pos, side="left")
+    le = np.searchsorted(order_neg, pos, side="right")
+    v10 = (lt + 0.5 * (le - lt)) / float(n)
+
+    order_pos = np.sort(pos)
+    gt = m - np.searchsorted(order_pos, neg, side="right")
+    ge = m - np.searchsorted(order_pos, neg, side="left")
+    v01 = (gt + 0.5 * (ge - gt)) / float(m)
+    return float(v10.mean()), v10, v01
+
+
+def delong_roc_test(y_true: np.ndarray, prob_a: np.ndarray, prob_b: np.ndarray) -> dict[str, float]:
+    """Two-sided paired DeLong test for ROC-AUC difference AUC(a) - AUC(b)."""
+    from scipy.stats import norm
+
+    y = np.asarray(y_true, dtype=int)
+    pa = np.asarray(prob_a, dtype=np.float64)
+    pb = np.asarray(prob_b, dtype=np.float64)
+    pos_mask = y == 1
+    neg_mask = y == 0
+    m, n = int(pos_mask.sum()), int(neg_mask.sum())
+    if m < 2 or n < 2:
+        return {"auc_a": 0.5, "auc_b": 0.5, "diff": 0.0, "z_stat": 0.0, "p_value": 1.0}
+
+    auc_a, v10_a, v01_a = _delong_structural_components(pa[pos_mask], pa[neg_mask])
+    auc_b, v10_b, v01_b = _delong_structural_components(pb[pos_mask], pb[neg_mask])
+    diff_v10 = v10_a - v10_b
+    diff_v01 = v01_a - v01_b
+    var = float(np.var(diff_v10, ddof=1) / m + np.var(diff_v01, ddof=1) / n)
+    diff = auc_a - auc_b
+    if var <= 1e-18:
+        return {"auc_a": auc_a, "auc_b": auc_b, "diff": diff, "z_stat": 0.0, "p_value": 1.0}
+    z = diff / float(np.sqrt(var))
+    p_val = float(2.0 * (1.0 - norm.cdf(abs(z))))
+    return {"auc_a": auc_a, "auc_b": auc_b, "diff": diff, "z_stat": float(z), "p_value": p_val}
+
+
+def compute_alert_flip_rate(traj_probs: np.ndarray, t0_month_idx: np.ndarray, threshold: float) -> float:
+    """Fraction of consecutive active provider-month transitions that flip alert state."""
+    n_p, t_len = traj_probs.shape
+    flips = 0
+    transitions = 0
+    for i in range(n_p):
+        t0 = max(0, int(t0_month_idx[i]))
+        if t0 >= t_len - 1:
+            continue
+        alerts = traj_probs[i, t0:] >= threshold
+        flips += int(np.sum(alerts[1:] != alerts[:-1]))
+        transitions += len(alerts) - 1
+    return float(flips / transitions) if transitions > 0 else 0.0
+
+
+def get_run_provenance(config: dict | None = None) -> dict:
+    """Return reproducible run metadata (git SHA, UTC timestamp, config snapshot)."""
+    import datetime
+    import subprocess
+
+    try:
+        sha = subprocess.check_output(["git", "rev-parse", "HEAD"], stderr=subprocess.DEVNULL, text=True).strip()
+    except Exception:
+        sha = "unknown"
+    return {
+        "git_sha": sha,
+        "timestamp_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        "config": config or {},
+    }

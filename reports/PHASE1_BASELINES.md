@@ -1,9 +1,16 @@
-# Phase 1 Verified Baseline Results (`Regime A`, 5×5 Leakage-Free CV)
+# Phase 1 Baseline Results — v1 Snapshot (`Regime A`, 5×5 CV — **SUPERSEDED BY v2 CODE FIXES**)
+
+> **WARNING — REGENERATION REQUIRED:** Following a peer-review audit, the v1 Phase 1 run recorded below was found to have three issues now **fixed in `src/`**:
+> 1. `B2plus_XGB_Graph` computed motif features globally across `train+val+test` and combined per-provider horizons (transductive + cross-provider future-edge leakage).
+> 2. `tabular_regime_A_h1m.npz` lacked `thresholds_json`, causing fallback to `threshold=0.5` at `h=1 mo` (`B0 F1=0.1711`).
+> 3. `B0–B2+` were uncalibrated while GNN baselines used post-hoc calibration (now unified on Platt scaling across all models).
+>
+> Re-run `python -m src.models.baselines_tabular --no-cache` once raw Mendeley CSVs are placed in `data/raw/` to replace these numbers with verified v2 leak-free outputs (`inductive_motifs_v2`).
 
 **Date:** 27 December 2026  
 **Dataset:** Mendeley `10.17632/552r52kmgb.1` (`5,410` providers, `506` pos = `9.353%`, `558,211` claims, SHA-256 verified)  
-**Splits:** [artifacts/splits_5fold.json](file:///Users/rohansmac/Documents/projects/insurance-fraud/artifacts/splits_5fold.json) (5-fold Stratified GroupKFold by `Provider` ID × `PotentialFraud` × claim-volume quartile; 5 seeds `[42, 101, 202, 303, 404]`)  
-**Raw Results & OOF Arrays:** [artifacts/baselines_tabular_regime_A.json](file:///Users/rohansmac/Documents/projects/insurance-fraud/artifacts/baselines_tabular_regime_A.json), `artifacts/oof/tabular_regime_A_h*m.npz`
+**Splits:** [artifacts/splits_5fold.json](../artifacts/splits_5fold.json) (5-fold Stratified GroupKFold by `Provider` ID × `PotentialFraud` × claim-volume quartile; 5 seeds `[42, 101, 202, 303, 404]`)  
+**Raw Results & OOF Arrays:** [artifacts/baselines_tabular_regime_A.json](../artifacts/baselines_tabular_regime_A.json), `artifacts/oof/tabular_regime_A_h*m.npz`
 
 ---
 

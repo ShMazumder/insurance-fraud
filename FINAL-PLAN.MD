@@ -2,7 +2,7 @@
 
 **Working Title:** *Explainable Temporal Heterogeneous Graph Learning for Early Detection of Potentially Coordinated Healthcare Insurance Fraud*  
 **Target Journal:** *Discover Applied Sciences* (Springer Nature; verify exact quartile, keyword cap, and formatting rules immediately prior to submission `[VERIFY]`)  
-**Status:** **LOCKED v2** (post-comparison synthesis + Claude technical review fixes — see [VERDICT.MD](file:///Users/rohansmac/Documents/projects/insurance-fraud/VERDICT.MD))  
+**Status:** **LOCKED v2** (post-comparison synthesis + Claude technical review fixes — see [VERDICT.MD](VERDICT.MD))  
 **Date Locked:** 27 December 2026  
 **Integrity Rule:** Zero fabricated numbers, citations, DOIs, or dataset counts. Every unverified external/raw-data detail carries `[VERIFY]` until resolved in Phase 0.
 
@@ -17,7 +17,7 @@
 | **Data-1** | Zhou, T. (2024). *HEALTHCARE PROVIDER FRAUD DETECTION ANALYSIS*, Mendeley Data v1, DOI: `10.17632/552r52kmgb.1` (CC BY 4.0, published `2024-04-12`) | Primary 4-table benchmark dataset | **Verified & SHA-256 matched:** `5,410` providers (`506` pos = `9.353%`), `138,556` beneficiaries, `40,474` IP + `517,737` OP claims (`558,211` total, `0` dups, `0` IP∩OP ID collisions), `100,737` unique physicians, `11,014` diag / `1,324` proc codes (ICD-9-CM style), dates `2008-11-27`–`2009-12-31` (`2009-01`–`2009-12` full coverage; `1` claim in `2008-12` under Regime A). Exact label adjudication & DE-SynPUF lineage still undocumented (**`[VERIFY]`**). |
 | **Doc-1** | CMS *Medicare Claims Synthetic Public Use Files (DE-SynPUF)* (`cms.gov/.../medicare-claims-synthetic-public-use-files`) | Schema semantics (`CLM_FROM_DT`, `CLM_THRU_DT`) & synthetic-data caution | Confirmed CMS warns DE-SynPUF has limited inferential value; exact link from Data-1 to DE-SynPUF **`[VERIFY]`** |
 | **Lit-1** | Iowa State Digital Repository UUID `126e0630-b3e4-4e71-970e-93e984d4c6db` | Prompt literature anchor | **Unindexed / unretrieved.** Do NOT cite any claim, title, method, or metric until PDF is read in full **`[VERIFY]`** |
-| **Repo-1** | GitHub: `rohansoni634/Healthcare-Provider-Fraud-Detection-Analysis` | Historical tabular baseline reference | **Verified at commit `281e9b5eb25699093e3cf618e39102a4bbb72f5e` (`2020-10-10`):** Kaggle origin, horizontal outer merge, `DOD`/annual-amt leakage, test-set `Normalizer().fit(...)` bug, claim-level random split, 70-tree stacked ensemble (quarantined from main table; see [PHASE0_AUDIT.md](file:///Users/rohansmac/Documents/projects/insurance-fraud/reports/PHASE0_AUDIT.md)). |
+| **Repo-1** | GitHub: `rohansoni634/Healthcare-Provider-Fraud-Detection-Analysis` | Historical tabular baseline reference | **Verified at commit `281e9b5eb25699093e3cf618e39102a4bbb72f5e` (`2020-10-10`):** Kaggle origin, horizontal outer merge, `DOD`/annual-amt leakage, test-set `Normalizer().fit(...)` bug, claim-level random split, 70-tree stacked ensemble (quarantined from main table; see [PHASE0_AUDIT.md](reports/PHASE0_AUDIT.md)). |
 | **Lit-2** | Yoo, Shin & Kyeong (2023). *Medicare Fraud Detection Using Graph Analysis: A Comparative Study of Machine Learning and Graph Neural Networks*. *IEEE Access*, 11, 88278–88294. DOI: `10.1109/ACCESS.2023.3305962` | Justifies mandatory **B2+ (ML + graph centrality)** baseline | **Verified** |
 | **Lit-3** | Curtis et al. (2025). *A review of distinct machine learning classifiers for healthcare fraud detection*. *Journal of Big Data*, 12, 238. DOI: `10.1186/s40537-025-01295-3` | Recent healthcare fraud survey framing | **Verified** |
 | **Lit-4** | Lu et al. (2023). *Health insurance fraud detection by using an attributed heterogeneous information network with a hierarchical attention mechanism* (MHAMFD). *BMC Med. Inform. Decis. Mak.*, 23, 62. DOI: `10.1186/s12911-023-02152-0` | Prior HIN fraud baseline context | **Verified** |
@@ -278,19 +278,19 @@ flowchart LR
 
 ```text
 src/
-  data/      # audit_schema.py, preprocess.py (vertical union), splits.py, graph_builder.py
-  features/  # causal_stats.py, motifs.py, null_models.py (degree-preserving randomization)
-  models/    # baselines_tabular.py (B0-B2+), baselines_gnn.py (B3-B5), ethgn.py (P1)
-  explain/   # htg_pg_explainer.py, gnn_explainer_check.py, temporal_occlusion.py, case_card.py
-  eval/      # metrics.py, stats_tests.py (bootstrap/DeLong/Holm), motif_injector.py, stress_tests.py
-configs/     # YAML specs for every horizon, regime, fold, seed, and Optuna space
-tests/       # unit tests asserting zero NULL hubs, zero future edges, zero provider overlap
+  data/      # audit_schema.py, preprocess.py (vertical union + DRG mask), splits.py, graph_builder.py, temporal_snapshots.py
+  features/  # causal_stats.py, motifs.py (inductive cutoff-bounded), null_models.py (degree-preserving randomization)
+  models/    # baselines_tabular.py (B0-B2+), baselines_gnn.py (B3-B5; B4_HeteroSAGE), ethgn.py (true EdgeAwareHGTLayer + GRU), train_ethgn.py
+  explain/   # two_level_explainer.py (HeteroPGExplainer + symmetric masking + IG + occlusion + edge P/R/IoU + Case Card)
+  eval/      # metrics.py (AP/AUEC/Platt/DeLong/bootstrap/Holm/ES/flip), motif_injector.py, motif_benchmark.py, compare_all.py
+configs/     # base.yaml (single source of truth for splits, horizons, windows, eval)
+tests/       # test_leakage.py (schema, DRG, transductive/future-edge, vocab/scaler, edge-awareness, motifs, explainer)
 ```
 
 | Phase | Gate / Deliverable | Exit Criterion |
 | :---: | :--- | :--- |
-| **0** | Download Data-1, SHA-256, `audit_schema.py`, inspect `Repo-1` commit & `Lit-1` PDF | **DONE** (Data-1 SHA-256 verified, [DATA_AUDIT.md](file:///Users/rohansmac/Documents/projects/insurance-fraud/reports/DATA_AUDIT.md), [PHASE0_AUDIT.md](file:///Users/rohansmac/Documents/projects/insurance-fraud/reports/PHASE0_AUDIT.md); `Lit-1` unindexed) |
-| **1** | Lock splits JSON + causal feature pipeline + **B0, B1, B2, B2+** | **DONE** — [PHASE1_BASELINES.md](file:///Users/rohansmac/Documents/projects/insurance-fraud/reports/PHASE1_BASELINES.md) (`AUEC`: `B1_LogReg=0.6959`, `B2_LGBM=0.6857`, `B2_XGB=0.6839`, `B2+=0.6831`) |
+| **0** | Download Data-1, SHA-256, `audit_schema.py`, inspect `Repo-1` commit & `Lit-1` PDF | **DONE** (Data-1 SHA-256 verified, [DATA_AUDIT.md](reports/DATA_AUDIT.md), [PHASE0_AUDIT.md](reports/PHASE0_AUDIT.md); `Lit-1` unindexed) |
+| **1** | Lock splits JSON + causal feature pipeline + **B0, B1, B2, B2+** | **DONE** — [PHASE1_BASELINES.md](reports/PHASE1_BASELINES.md) (`AUEC`: `B1_LogReg=0.6959`, `B2_LGBM=0.6857`, `B2_XGB=0.6839`, `B2+=0.6831`) |
 | **2** | Static & homogeneous GNN baselines (**B3, B4, B5**) with equal Optuna budget | Matched CV logs + runtime/VRAM profiles |
 | **3** | Primary **P1 (`2L Edge-HGT + GRU`)** + 5 core ablations (**A1, A2, A3, A9, A11**) | 5×5 CV headline + 3-seed ablations, calibration, Regime A/A+30d/B |
 | **4** | Two-level XAI (PGExplainer/occlusion + optional HTGExplainer) + **table-level motif-injection benchmark** + dropout/label-noise tests | Fidelity–Sparsity curves vs. random, IoU, SIU Case Cards |

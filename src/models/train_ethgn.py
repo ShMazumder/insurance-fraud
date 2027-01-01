@@ -1,8 +1,13 @@
-"""Phase 3 Trainer: Primary P1 (E-THGN: 2L Edge-HGT + GRU) + 5 Core Ablations (A1, A2, A3, A9, A11).
+"""Phase 3 Trainer: Primary P1 (E-THGN: 2L Edge-Aware HGT + GRU) + Core Ablations.
 
-Saves per-horizon AND full-trajectory `[N_p, T]` out-of-fold seed-averaged probability arrays
-so early-detection metrics (`ES`, `D_obs`, `Flip Rate`), paired bootstrap vs `B2plus_XGB_Graph`,
-and Level-1/Level-2 explainers all read the exact same verified predictions.
+Fixes vs v1:
+- Passes `edge_attr_dict` directly into `EdgeAwareHGTLayer` (true edge conditioning).
+- Uses strictly causal per-snapshot `vocabs[t]` and `scalers[t]` (zero future leakage).
+- Reads `spatial_window_months`, `rare_code_min_freq`, `max_code_hub_percentile`, and eval
+  settings directly from `configs/base.yaml` (no silent `W=1` drift!).
+- Uses Platt scaling (`a*z + b`) per horizon (corrects Focal-Loss base-rate shift).
+- Uses non-deprecated `torch.amp.GradScaler("cuda")`, NaN-safe checkpointing,
+  alert flip rate, DeLong ROC test, per-seed AP mean/std, `thresholds_json`, and provenance.
 """
 from __future__ import annotations
 
@@ -20,18 +25,23 @@ import yaml
 from sklearn.metrics import average_precision_score
 from torch.utils.checkpoint import checkpoint as grad_checkpoint
 
+from src.data.preprocess import apply_visibility_regime
 from src.data.splits import load_splits
 from src.data.temporal_snapshots import build_monthly_bundle
 from src.eval.metrics import (
+    apply_platt_scaling,
+    compute_alert_flip_rate,
     compute_auec,
     compute_classification_metrics,
     compute_earliness_and_delay,
+    delong_roc_test,
+    fit_platt_scaling,
+    get_run_provenance,
     paired_bootstrap_ap_diff,
     select_best_f1_threshold,
     threshold_at_target_fpr,
 )
-from src.models.baselines_gnn import fit_temperature
-from src.models.ethgn import ETHGN, FocalLossWithLogits
+from src.models.ethgn import ETHGN
 
 
 def _set_seed(seed: int) -> None:
@@ -42,12 +52,11 @@ def _set_seed(seed: int) -> None:
 
 
 def _horizon_step_indices(months_since_t0: np.ndarray, indices: np.ndarray, h_months: int, T: int) -> np.ndarray:
-    """Map each provider to its snapshot index corresponding to ΔT = `h_months` after t0."""
+    """Map each provider to its latest observed snapshot <= ΔT = `h_months` after t0."""
     target_dt = h_months - 1
     out = np.empty(len(indices), dtype=np.int64)
     for k, pi in enumerate(indices):
         row = months_since_t0[pi]
-        # Latest observed snapshot <= target_dt (handles short/cold-start providers cleanly)
         valid = np.where((row >= 0) & (row <= target_dt))[0]
         if len(valid) > 0:
             out[k] = valid[-1]
@@ -77,7 +86,16 @@ def run_ethgn_experiment(
     lr: float = 1.5e-3,
     hidden_dim: int = 64,
     gru_dim: int = 64,
-    spatial_window_months: int = 1,
+    spatial_window_months: int = 3,
+    rare_code_min_freq: int = 5,
+    max_code_hub_percentile: float = 99.0,
+    k_pcts: tuple[float, ...] = (0.01, 0.05, 0.10),
+    k_abs: tuple[int, ...] = (25, 50),
+    ece_bins: int = 10,
+    target_fpr: float = 0.05,
+    consecutive_alert: int = 2,
+    bootstrap_resamples: int = 10000,
+    config_snapshot: dict | None = None,
     out_dir: Path = Path("artifacts"),
     save_checkpoints: bool = False,
     device_str: str | None = None,
@@ -125,26 +143,28 @@ def run_ethgn_experiment(
         va_idx = np.array([p_map[p] for p in va_p])
         te_idx = np.array([p_map[p] for p in te_p])
 
-        # Build inductive causal snapshot sequences: train / val / test
-        b_tr, vocab, scaler = build_monthly_bundle(
+        b_tr, vocabs, scalers = build_monthly_bundle(
             claims, bene, providers, tr_p, tr_p,
             regime=regime, spatial_window_months=spatial_window_months,
             include_bene_attributes=include_bene_attributes, include_phy=include_phy,
             include_bene=include_bene, include_codes=include_codes, include_shortcuts=include_shortcuts,
+            rare_code_min_freq=rare_code_min_freq, max_code_hub_percentile=max_code_hub_percentile,
         )
         b_va, _, _ = build_monthly_bundle(
             claims, bene, providers, tr_p, tr_p + va_p,
             regime=regime, spatial_window_months=spatial_window_months,
             include_bene_attributes=include_bene_attributes, include_phy=include_phy,
             include_bene=include_bene, include_codes=include_codes, include_shortcuts=include_shortcuts,
-            vocab=vocab, scaler=scaler,
+            vocabs=vocabs, scalers=scalers,
+            rare_code_min_freq=rare_code_min_freq, max_code_hub_percentile=max_code_hub_percentile,
         )
         b_te, _, _ = build_monthly_bundle(
             claims, bene, providers, tr_p, providers,
             regime=regime, spatial_window_months=spatial_window_months,
             include_bene_attributes=include_bene_attributes, include_phy=include_phy,
             include_bene=include_bene, include_codes=include_codes, include_shortcuts=include_shortcuts,
-            vocab=vocab, scaler=scaler,
+            vocabs=vocabs, scalers=scalers,
+            rare_code_min_freq=rare_code_min_freq, max_code_hub_percentile=max_code_hub_percentile,
         )
         T = len(b_tr.months)
         T_global = T
@@ -152,8 +172,6 @@ def run_ethgn_experiment(
             traj_sum = np.zeros((N_p, T), dtype=np.float64)
         t0_global[te_idx] = b_te.t0_month_idx[te_idx]
 
-        # Keep snapshot graphs on CPU RAM and stream one snapshot at a time to GPU
-        # (prevents 14+ GiB VRAM blowup from holding all 12 HGTConv graphs at once!)
         tr_graphs_cpu = b_tr.graphs
         va_graphs_cpu = b_va.graphs
         te_graphs_cpu = b_te.graphs
@@ -175,6 +193,7 @@ def run_ethgn_experiment(
                 metadata=b_tr.metadata,
                 node_in_dims=b_tr.node_in_dims,
                 prov_tab_dim=b_tr.prov_tab_dim,
+                edge_attr_dims=b_tr.edge_attr_dims,
                 hidden_dim=hidden_dim,
                 gru_dim=gru_dim,
                 num_layers=2,
@@ -183,30 +202,32 @@ def run_ethgn_experiment(
             static_head = torch.nn.Linear(hidden_dim + b_tr.prov_tab_dim, 1).to(device) if not use_gru else None
             params = list(model.parameters()) + (list(static_head.parameters()) if static_head is not None else [])
             opt = torch.optim.AdamW(params, lr=lr, weight_decay=1e-4)
-            scaler_amp = torch.cuda.amp.GradScaler(enabled=amp_enabled)
+            scaler_amp = torch.amp.GradScaler("cuda", enabled=amp_enabled)
 
             def _encode_one_cpu_graph(g_cpu):
                 g_gpu = g_cpu.to(device, non_blocking=False)
                 x_d = g_gpu.x_dict
                 ei_d = g_gpu.edge_index_dict
+                ea_d = {et: g_gpu[et].edge_attr for et in g_gpu.edge_types if "edge_attr" in g_gpu[et]}
                 if use_grad_checkpoint and model.training:
-                    # Pack tensors positionally for checkpointing
                     nt_keys = list(x_d.keys())
                     et_keys = list(ei_d.keys())
-                    x_vals = [x_d[k] for k in nt_keys]
-                    ei_vals = [ei_d[k] for k in et_keys]
-                    def _fn(*tensors):
-                        xd = {k: tensors[i] for i, k in enumerate(nt_keys)}
-                        eid = {k: tensors[len(nt_keys) + j] for j, k in enumerate(et_keys)}
-                        return model.encode_snapshot(xd, eid)
-                    return grad_checkpoint(_fn, *x_vals, *ei_vals, use_reentrant=False)
-                return model.encode_snapshot(x_d, ei_d)
+                    ea_keys = list(ea_d.keys())
+                    tensors = [x_d[k] for k in nt_keys] + [ei_d[k] for k in et_keys] + [ea_d[k] for k in ea_keys]
+
+                    def _fn(*args):
+                        i0 = len(nt_keys)
+                        i1 = i0 + len(et_keys)
+                        xd = {k: args[i] for i, k in enumerate(nt_keys)}
+                        eid = {k: args[i0 + j] for j, k in enumerate(et_keys)}
+                        ead = {k: args[i1 + m] for m, k in enumerate(ea_keys)}
+                        return model.encode_snapshot(xd, eid, ead)
+
+                    return grad_checkpoint(_fn, *tensors, use_reentrant=False)
+                return model.encode_snapshot(x_d, ei_d, ea_d)
 
             def _forward_logits(graphs_cpu, x_s, dt_s, act_s):
-                h_list = []
-                for g_cpu in graphs_cpu:
-                    h_list.append(_encode_one_cpu_graph(g_cpu))
-                h_seq = torch.stack(h_list, dim=1)
+                h_seq = torch.stack([_encode_one_cpu_graph(g_cpu) for g_cpu in graphs_cpu], dim=1)
                 if use_gru:
                     return model.forward_sequence(h_seq, x_s, dt_s, act_s)
                 return static_head(torch.cat([h_seq, x_s], dim=-1)).squeeze(-1)
@@ -233,11 +254,12 @@ def run_ethgn_experiment(
                             logits_seq[tr_idx_t], tgt, pos_weight=torch.tensor(pos_w, device=device), reduction="none"
                         )
                         loss = (bce * mask_tr).sum() / mask_tr.sum().clamp(min=1.0)
-                scaler_amp.scale(loss).backward()
-                scaler_amp.unscale_(opt)
-                torch.nn.utils.clip_grad_norm_(params, 2.0)
-                scaler_amp.step(opt)
-                scaler_amp.update()
+                if torch.isfinite(loss):
+                    scaler_amp.scale(loss).backward()
+                    scaler_amp.unscale_(opt)
+                    torch.nn.utils.clip_grad_norm_(params, 2.0)
+                    scaler_amp.step(opt)
+                    scaler_amp.update()
 
                 if (ep + 1) % 5 == 0 or ep == epochs - 1:
                     model.eval()
@@ -245,17 +267,29 @@ def run_ethgn_experiment(
                         static_head.eval()
                     with torch.no_grad(), torch.amp.autocast(device_type=device.type, dtype=torch.float16, enabled=amp_enabled):
                         lv = _forward_logits(va_graphs_cpu, x_va_t, dt_va_t, act_va_t).float().cpu().numpy()
-                    ap = float(average_precision_score(y_all[va_idx], lv[va_idx, h3_va_t]))
-                    if ap > best_ap:
-                        best_ap = ap
-                        best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
-                        best_sh = {k: v.detach().cpu().clone() for k, v in static_head.state_dict().items()} if static_head else None
+                    scores_va = lv[va_idx, h3_va_t]
+                    if np.isfinite(scores_va).all():
+                        ap = float(average_precision_score(y_all[va_idx], scores_va))
+                        if ap > best_ap:
+                            best_ap = ap
+                            best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+                            best_sh = {k: v.detach().cpu().clone() for k, v in static_head.state_dict().items()} if static_head else None
 
-            model.load_state_dict({k: v.to(device) for k, v in best_state.items()})
+            if best_state is not None:
+                model.load_state_dict({k: v.to(device) for k, v in best_state.items()})
             if static_head is not None and best_sh is not None:
                 static_head.load_state_dict({k: v.to(device) for k, v in best_sh.items()})
-            if save_checkpoints and s_i == 0:
-                torch.save({"model": best_state, "metadata": b_tr.metadata, "node_in_dims": b_tr.node_in_dims, "prov_tab_dim": b_tr.prov_tab_dim}, ckpt_dir / f"fold{f_id}_seed{seed}.pt")
+            if save_checkpoints and s_i == 0 and best_state is not None:
+                torch.save(
+                    {
+                        "model": best_state,
+                        "metadata": b_tr.metadata,
+                        "node_in_dims": b_tr.node_in_dims,
+                        "edge_attr_dims": b_tr.edge_attr_dims,
+                        "prov_tab_dim": b_tr.prov_tab_dim,
+                    },
+                    ckpt_dir / f"fold{f_id}_seed{seed}.pt",
+                )
 
             model.eval()
             if static_head is not None:
@@ -264,20 +298,28 @@ def run_ethgn_experiment(
                 lv_all = _forward_logits(va_graphs_cpu, x_va_t, dt_va_t, act_va_t).float().cpu().numpy()
                 lt_all = _forward_logits(te_graphs_cpu, x_te_t, dt_te_t, act_te_t).float().cpu().numpy()
 
-            # Calibrate per-horizon using validation fold logits
-            temp_h3 = fit_temperature(lv_all[va_idx, h3_va_t], y_all[va_idx])
-            probs_te_traj = 1.0 / (1.0 + np.exp(-lt_all[te_idx] / temp_h3))
+            # Per-snapshot Platt calibration for trajectory early-alert metrics
+            probs_te_traj = np.zeros((len(te_idx), T), dtype=np.float64)
+            for t_i in range(T):
+                va_seen = va_idx[ms_va[va_idx, t_i] >= 0]
+                if len(va_seen) >= 10 and len(np.unique(y_all[va_seen])) >= 2:
+                    platt_t = fit_platt_scaling(lv_all[va_seen, t_i], y_all[va_seen], is_logit=True)
+                else:
+                    platt_t = fit_platt_scaling(lv_all[va_idx, h3_va_t], y_all[va_idx], is_logit=True)
+                probs_te_traj[:, t_i] = apply_platt_scaling(lt_all[te_idx, t_i], platt_t, is_logit=True)
             traj_sum[te_idx] += probs_te_traj
             traj_cnt[te_idx] += 1.0
-            probs_va_h3 = 1.0 / (1.0 + np.exp(-lv_all[va_idx, h3_va_t] / temp_h3))
-            val_fpr_thrs.append(threshold_at_target_fpr(y_all[va_idx], probs_va_h3, target_fpr=0.05))
+
+            platt_h3 = fit_platt_scaling(lv_all[va_idx, h3_va_t], y_all[va_idx], is_logit=True)
+            probs_va_h3 = apply_platt_scaling(lv_all[va_idx, h3_va_t], platt_h3, is_logit=True)
+            val_fpr_thrs.append(threshold_at_target_fpr(y_all[va_idx], probs_va_h3, target_fpr=target_fpr))
 
             for h in horizons_months:
                 va_t = _horizon_step_indices(ms_va, va_idx, h, T)
                 te_t = _horizon_step_indices(ms_te, te_idx, h, T)
-                temp_h = fit_temperature(lv_all[va_idx, va_t], y_all[va_idx])
-                pv = 1.0 / (1.0 + np.exp(-lv_all[va_idx, va_t] / temp_h))
-                pt = 1.0 / (1.0 + np.exp(-lt_all[te_idx, te_t] / temp_h))
+                platt_h = fit_platt_scaling(lv_all[va_idx, va_t], y_all[va_idx], is_logit=True)
+                pv = apply_platt_scaling(lv_all[va_idx, va_t], platt_h, is_logit=True)
+                pt = apply_platt_scaling(lt_all[te_idx, te_t], platt_h, is_logit=True)
                 oof_h[h][s_i, te_idx] = pt
                 val_f1_thrs[h].append(select_best_f1_threshold(y_all[va_idx], pv))
 
@@ -294,6 +336,7 @@ def run_ethgn_experiment(
             torch.cuda.empty_cache()
 
     seed_avg_h = {h: oof_h[h].mean(axis=0) for h in horizons_months}
+    med_thrs = {h: float(np.median(val_f1_thrs[h])) for h in horizons_months}
     traj_avg = traj_sum / np.maximum(traj_cnt[:, None], 1.0)
     np.savez_compressed(
         oof_dir / f"{run_name}.npz",
@@ -301,28 +344,52 @@ def run_ethgn_experiment(
         y=y_all.astype(int),
         t0_month_idx=t0_global,
         traj=traj_avg,
+        thresholds_json=json.dumps({str(h): med_thrs[h] for h in horizons_months}),
         **{f"h{h}m": seed_avg_h[h] for h in horizons_months},
+        **{f"h{h}m_seeds": oof_h[h] for h in horizons_months},
     )
 
-    metrics_by_h = {str(h): compute_classification_metrics(y_all, seed_avg_h[h], threshold=float(np.median(val_f1_thrs[h]))) for h in horizons_months}
+    claims_r = apply_visibility_regime(claims, regime)
+    metrics_by_h: dict[str, Any] = {}
+    for h in horizons_months:
+        t0_all = claims_r.groupby("Provider", observed=True)["vis_dt"].transform("min")
+        c_tab = claims_r[claims_r["vis_dt"] <= t0_all + pd.Timedelta(days=int(h * 30))]
+        reimb_map = c_tab.groupby("Provider", observed=True)["reimb_amt"].sum().to_dict()
+        reimb_totals = np.array([float(reimb_map.get(p, 0.0)) for p in providers], dtype=np.float64)
+        met = compute_classification_metrics(
+            y_all, seed_avg_h[h], threshold=med_thrs[h],
+            k_pcts=k_pcts, k_abs=k_abs, reimb_totals=reimb_totals, ece_bins=ece_bins,
+        )
+        seed_aps = [float(average_precision_score(y_all, oof_h[h][si])) for si in range(len(seeds))]
+        met["seed_ap_mean"] = float(np.mean(seed_aps))
+        met["seed_ap_std"] = float(np.std(seed_aps, ddof=0))
+        metrics_by_h[str(h)] = met
+
     auec = compute_auec(horizons_months, [metrics_by_h[str(h)]["pr_auc"] for h in horizons_months])
 
-    # Early-detection ES & Time-to-First-Alert (v2 guards: r=2 rule + t0 < t_end)
     score_series = {providers[i]: [(t, float(traj_avg[i, t])) for t in range(max(0, int(t0_global[i])), T_global)] for i in range(N_p)}
     y_map = {providers[i]: int(y_all[i]) for i in range(N_p)}
     t0_map = {providers[i]: int(max(0, t0_global[i])) for i in range(N_p)}
     fpr_thr = float(np.median(val_fpr_thrs))
-    earliness_r2 = compute_earliness_and_delay(score_series, y_map, t0_map, T_global - 1, fpr_thr, consecutive=2)
+    earliness_r2 = compute_earliness_and_delay(score_series, y_map, t0_map, T_global - 1, fpr_thr, consecutive=consecutive_alert)
     earliness_r1 = compute_earliness_and_delay(score_series, y_map, t0_map, T_global - 1, fpr_thr, consecutive=1)
+    flip_rate = compute_alert_flip_rate(traj_avg, t0_global, fpr_thr)
 
-    # Pre-registered primary comparison vs cached B2plus_XGB_Graph at ΔT = 3 months (if present)
-    primary_cmp = {}
+    primary_cmp: dict[str, Any] = {}
     b_oof = oof_dir / f"tabular_regime_{regime}_h3m.npz"
     if b_oof.exists() and 3 in seed_avg_h:
-        bd = np.load(b_oof)
+        bd = np.load(b_oof, allow_pickle=True)
         assert (bd["providers"] == np.array(providers)).all(), "Provider order mismatch!"
-        primary_cmp["P1_vs_B2plus_3m"] = paired_bootstrap_ap_diff(y_all, seed_avg_h[3], bd["B2plus_XGB_Graph"], n_resamples=10000, seed=42)
-        primary_cmp["P1_vs_B1_LR_3m"] = paired_bootstrap_ap_diff(y_all, seed_avg_h[3], bd["B1_LogReg"], n_resamples=10000, seed=42)
+        primary_cmp["P1_vs_B2plus_3m"] = paired_bootstrap_ap_diff(
+            y_all, seed_avg_h[3], bd["B2plus_XGB_Graph"], n_resamples=bootstrap_resamples, seed=42
+        )
+        primary_cmp["P1_vs_B2plus_3m_delong"] = delong_roc_test(y_all, seed_avg_h[3], bd["B2plus_XGB_Graph"])
+        primary_cmp["P1_vs_B1_LR_3m"] = paired_bootstrap_ap_diff(
+            y_all, seed_avg_h[3], bd["B1_LogReg"], n_resamples=bootstrap_resamples, seed=42
+        )
+        primary_cmp["P1_vs_B2_LGBM_3m"] = paired_bootstrap_ap_diff(
+            y_all, seed_avg_h[3], bd["B2_LGBM"], n_resamples=bootstrap_resamples, seed=42
+        )
 
     result = {
         "run_name": run_name,
@@ -335,17 +402,25 @@ def run_ethgn_experiment(
             "include_shortcuts": include_shortcuts,
             "use_gru": use_gru,
             "loss_type": loss_type,
+            "edge_aware": True,
+            "spatial_window_months": spatial_window_months,
+            "calibration": "platt_scaling_per_snapshot",
         },
         "seeds": seeds,
+        "epochs": epochs,
+        "lr": lr,
+        "hidden_dim": hidden_dim,
         "device": str(device),
         "runtime_sec": round(time.time() - t_start, 2),
+        "provenance": get_run_provenance(config_snapshot),
         "auec": auec,
         "horizons": metrics_by_h,
         "earliness_r2": earliness_r2,
         "earliness_r1": earliness_r1,
+        "alert_flip_rate": flip_rate,
         "primary_comparison": primary_cmp,
     }
-    (out_dir / f"{run_name}.json").write_text(json.dumps(result, indent=2))
+    out_json.write_text(json.dumps(result, indent=2))
     print(f"DONE [{run_name}] AUEC={auec:.4f} AP@3m={metrics_by_h.get('3', {}).get('pr_auc', 0):.4f} time={result['runtime_sec']}s", flush=True)
     return result
 
@@ -355,7 +430,7 @@ def main() -> None:
     parser.add_argument("--config", default="configs/base.yaml")
     parser.add_argument("--suite", choices=["p1", "ablations", "all"], default="p1")
     parser.add_argument("--epochs", type=int, default=45)
-    parser.add_argument("--window-months", type=int, default=1)
+    parser.add_argument("--window-months", type=int, default=None)
     parser.add_argument("--hidden-dim", type=int, default=64)
     parser.add_argument("--save-checkpoints", action="store_true")
     parser.add_argument("--no-amp", action="store_true")
@@ -370,11 +445,21 @@ def main() -> None:
     labels = pd.read_parquet(pdir / "labels.parquet")
     splits = load_splits(Path(cfg["splits"]["splits_path"]))
     horizons = cfg["temporal"]["horizons_months"]
+    win_m = int(args.window_months if args.window_months is not None else cfg["temporal"]["spatial_window_months"])
 
     common = dict(
-        spatial_window_months=args.window_months,
+        spatial_window_months=win_m,
         hidden_dim=args.hidden_dim,
         gru_dim=args.hidden_dim,
+        rare_code_min_freq=int(cfg["features"]["rare_code_min_freq"]),
+        max_code_hub_percentile=float(cfg["features"]["max_code_hub_percentile"]),
+        k_pcts=tuple(cfg["eval"]["k_pcts"]),
+        k_abs=tuple(cfg["eval"]["k_abs"]),
+        ece_bins=int(cfg["eval"]["ece_bins"]),
+        target_fpr=float(cfg["eval"]["target_fpr_for_alert"]),
+        consecutive_alert=int(cfg["eval"]["alert_consecutive_snapshots"]),
+        bootstrap_resamples=int(cfg["eval"]["bootstrap_resamples"]),
+        config_snapshot=cfg,
         use_amp=not args.no_amp,
         use_grad_checkpoint=not args.no_grad_ckpt,
         out_dir=adir,

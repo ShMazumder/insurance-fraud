@@ -15,16 +15,35 @@ def _shannon_entropy(series: pd.Series) -> float:
     return float(-(p * np.log(p + 1e-12)).sum())
 
 
+def compute_provider_cutoffs(
+    claims_regime: pd.DataFrame,
+    horizon_months: int | None = None,
+    global_cutoff: pd.Timestamp | None = None,
+) -> pd.Series:
+    """Return each provider's causal cutoff timestamp `t_cut(p)` using `vis_dt`."""
+    df = claims_regime if global_cutoff is None else claims_regime[claims_regime["vis_dt"] <= global_cutoff]
+    if len(df) == 0:
+        return pd.Series(dtype="datetime64[ns]")
+    t0 = df.groupby("Provider", observed=True)["vis_dt"].min()
+    if horizon_months is None:
+        return df.groupby("Provider", observed=True)["vis_dt"].max()
+    cut = t0 + pd.Timedelta(days=int(horizon_months * 30))
+    if global_cutoff is not None:
+        cut = cut.clip(upper=global_cutoff)
+    return cut
+
+
 def slice_claims_by_horizon(
     claims_regime: pd.DataFrame,
     horizon_months: int | None = None,
     global_cutoff: pd.Timestamp | None = None,
 ) -> pd.DataFrame:
-    """Slice claims strictly causally using `vis_dt`.
+    """Slice claims strictly causally using `vis_dt` PER PROVIDER.
 
-    - If `horizon_months` is set (online-deployable ΔT): keep claims with
-      `vis_dt <= t_0(p) + horizon_months * 30 days` for each provider p.
-    - If `global_cutoff` is set (global calendar replay t_cal): keep `vis_dt <= global_cutoff`.
+    WARNING: For cross-provider graph/motif computation, NEVER connect two providers
+    directly inside this combined DataFrame because Provider A's early window (e.g., Jan)
+    could link to Provider B's later window (e.g., Nov). Use `filter_claims_for_cutoff`
+    (month/cutoff-bounded context) when building any cross-provider edges or motifs.
     """
     df = claims_regime.copy()
     if global_cutoff is not None:
@@ -34,6 +53,19 @@ def slice_claims_by_horizon(
         cutoff = t0 + pd.Timedelta(days=int(horizon_months * 30))
         df = df[df["vis_dt"] <= cutoff]
     return df
+
+
+def filter_claims_for_cutoff(
+    claims_regime: pd.DataFrame,
+    allowed_providers: set[str] | list[str],
+    cutoff_dt: pd.Timestamp,
+) -> pd.DataFrame:
+    """Return strictly causal context claims: `Provider in allowed_providers` AND `vis_dt <= cutoff_dt`.
+
+    Guarantees both inductive split isolation AND zero cross-provider future-edge leakage.
+    """
+    allowed_set = set(allowed_providers)
+    return claims_regime[(claims_regime["Provider"].isin(allowed_set)) & (claims_regime["vis_dt"] <= cutoff_dt)].copy()
 
 
 def build_causal_provider_features(
@@ -87,12 +119,12 @@ def build_causal_provider_features(
         if flag in c.columns:
             feat[f"{flag}_rate"] = g[flag].mean().reindex(idx, fill_value=0.0).astype(np.float32)
 
-    # Temporal span & claim velocity (strictly within slice)
+    # Temporal span & claim velocity (strictly within slice; floor denominator at 30d to prevent 1-claim 30x spike)
     dt_min = g["vis_dt"].min().reindex(idx)
     dt_max = g["vis_dt"].max().reindex(idx)
     span_days = ((dt_max - dt_min).dt.days.clip(lower=0).fillna(0) + 1.0).astype(np.float32)
     feat["active_span_days"] = span_days
-    feat["claims_per_30d"] = feat["n_claims"] / (span_days / 30.0)
+    feat["claims_per_30d"] = feat["n_claims"] / np.maximum(span_days / 30.0, 1.0)
 
     # Primary diagnosis & procedure entropy (will naturally be 0 in Regime B where masked)
     d1 = "ClmDiagnosisCode_1"
