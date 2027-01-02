@@ -17,8 +17,9 @@
 - **Inpatient claims:** `40474` (exact dups: `0`)
 - **Outpatient claims:** `517737` (exact dups: `0`)
 - **ClaimID overlap (IP ∩ OP):** `0`
-- **Unique diagnosis codes:** `11014` | **Unique procedure codes:** `1324`
-- **`ClmAdmitDiagnosisCode` present:** IP=`True`, OP=`True`
+- **Unique diagnosis codes:** `11014` | **Unique procedure codes:** `1324` | **Unique physicians (union IP∪OP):** `100737`
+- **Null ClaimIDs:** IP=`0`, OP=`0`
+- **`ClmAdmitDiagnosisCode` present:** IP=`True` (`100.00%` non-null), OP=`True` (`20.36%` non-null)
 - **Beneficiary `DOD` present:** `True` | **Annual amt cols:** `['IPAnnualReimbursementAmt', 'IPAnnualDeductibleAmt', 'OPAnnualReimbursementAmt', 'OPAnnualDeductibleAmt']`
 
 ## 3. Date Coverage & Anomalies

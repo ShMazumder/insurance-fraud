@@ -10,11 +10,11 @@
 
 ## 1. Data Setup & Re-Audit (Prerequisite)
 
-- [ ] **Download raw Mendeley dataset (`10.17632/552r52kmgb.1`)** manually into `data/raw/` (`Train.csv`, `Train_Beneficiarydata.csv`, `Train_Inpatientdata.csv`, `Train_Outpatientdata.csv`).
-- [ ] **Re-run schema audit** (`python -m src.data.audit_schema`) to verify SHA-256 checksums and populate previously missing fields in `reports/data_audit.json` & `reports/DATA_AUDIT.md`:
-  - `unique_physicians_total` (IP ∪ OP union; confirm `100,737`)
-  - `admit_diag_code_stats` (IP/OP non-null %; confirm `100.0%` IP / `20.36%` OP)
-  - `claim_id_null_ip` / `claim_id_null_op`
+- [x] **Download raw Mendeley dataset (`10.17632/552r52kmgb.1`)** manually into `data/raw/` (`Train.csv`, `Train_Beneficiarydata.csv`, `Train_Inpatientdata.csv`, `Train_Outpatientdata.csv`). *(Present locally; upload to Kaggle/Colab for GPU runs.)*
+- [x] **Re-run schema audit** (`python -m src.data.audit_schema`) — fixed `NameError` in `verify_raw_files`, verified SHA-256 checksums, and populated `reports/data_audit.json` & `reports/DATA_AUDIT.md`:
+  - `unique_physicians_total`: **`100,737`**
+  - `admit_diag_code_stats`: IP **`100.00%`** / OP **`20.36%`** non-null
+  - `claim_id_null_ip`: **`0`** / `claim_id_null_op`: **`0`**
 - [ ] **Rebuild canonical Parquet tables** (`python -m src.data.preprocess`) so `DiagnosisGroupCode` masking in Regime B and strict `ClaimID` NA checks are applied.
 - [ ] **Resolve provenance `[VERIFY]` tag:** Confirm whether Mendeley `10.17632/552r52kmgb.1` documents DE-SynPUF derivation or label adjudication; otherwise keep stated strictly as undocumented CMS-style benchmark.
 

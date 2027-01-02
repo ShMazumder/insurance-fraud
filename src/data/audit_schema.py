@@ -39,24 +39,6 @@ def verify_raw_files(raw_dir: Path, expected_files: dict[str, dict[str, Any]]) -
             "sha256": actual_sha,
             "expected_sha256": spec["sha256"],
         }
-    def _phys_union(dfs: list[tuple[pd.DataFrame, list[str]]]) -> int:
-        all_ids: set[str] = set()
-        for df, cols in dfs:
-            for c in cols:
-                all_ids.update(df[c].dropna().astype(str).unique())
-        return len(all_ids)
-
-    admit_diag_stats = {}
-    for tag, df in (("ip", ip), ("op", op)):
-        if "ClmAdmitDiagnosisCode" in df.columns:
-            admit_diag_stats[tag] = {
-                "present": True,
-                "null_count": int(df["ClmAdmitDiagnosisCode"].isna().sum()),
-                "non_null_pct": float(df["ClmAdmitDiagnosisCode"].notna().mean() * 100.0),
-            }
-        else:
-            admit_diag_stats[tag] = {"present": False, "null_count": len(df), "non_null_pct": 0.0}
-
     return {"all_ok": all_ok, "files": results}
 
 

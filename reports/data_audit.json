@@ -148,11 +148,26 @@
       "labels_exact_dups": 0,
       "unique_diag_codes": 11014,
       "unique_proc_codes": 1324,
+      "unique_physicians_total": 100737,
+      "claim_id_null_ip": 0,
+      "claim_id_null_op": 0,
       "unique_providers_in_claims": 5410
     },
     "has_admit_diag_code": {
       "ip": true,
       "op": true
+    },
+    "admit_diag_code_stats": {
+      "ip": {
+        "present": true,
+        "null_count": 0,
+        "non_null_pct": 100.0
+      },
+      "op": {
+        "present": true,
+        "null_count": 412312,
+        "non_null_pct": 20.36265517048231
+      }
     },
     "has_diag_group_code": {
       "ip": true,
