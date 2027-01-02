@@ -2,7 +2,7 @@
 
 **Title:** *Explainable Temporal Heterogeneous Graph Learning for Early Detection of Potentially Coordinated Healthcare Insurance Fraud*  
 **Target Journal:** *Discover Applied Sciences* (Springer Nature)  
-**Audience:** Undergraduate computer science, data science, or engineering student reading about this project for the first time.  
+**Audience:** Computer science, data science, or engineering student reading about this project for the first time.  
 **Last Updated:** 3 January 2027
 
 ---
