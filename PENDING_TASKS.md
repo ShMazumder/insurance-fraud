@@ -1,7 +1,7 @@
 # Pending Tasks — `insurance-fraud` (`E-THGN` v2)
 
-**Last Updated:** 2027-01-01  
-**Current Branch Tip:** `ae4badc` (all v2 code/leakage/edge-aware/motif/explainer/test fixes pushed to `origin/main`; `10/10` pytest checks passing)  
+**Last Updated:** 2027-01-02  
+**Current Branch Tip:** `390b43d` + `motif_benchmark` pandas 3.0 read-only fix (`10/10` pytest checks verified green under `OMP_NUM_THREADS=1` on macOS)  
 **Target Venue:** *Discover Applied Sciences* (Springer Nature)
 
 > **Why items below remain pending:** Raw Mendeley CSVs (`data/raw/`) are not stored on this machine, so full experimental runs, explainability outputs, motif-benchmark numbers, and manuscript tables must be executed on a machine/Colab/Kaggle environment with the dataset and GPU.

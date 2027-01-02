@@ -52,7 +52,7 @@ def run_motif_benchmark(
     rng = np.random.default_rng(seed)
     tr_mask = y_df["variant"].isin(train_variants)
     te_mask = y_df["variant"].isin(test_variants)
-    other_idx = y_df.index[~(tr_mask | te_mask)].to_numpy()
+    other_idx = y_df.index[~(tr_mask | te_mask)].to_numpy(copy=True)
     rng.shuffle(other_idx)
     half = len(other_idx) // 2
     tr_idx_df = np.concatenate([y_df.index[tr_mask].to_numpy(), other_idx[:half]])
